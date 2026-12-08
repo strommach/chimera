@@ -131,5 +131,5 @@ for func in proj.functions:
 * [ ] Virtualized disassembly & hex editor over Tauri binary IPC
 * [ ] Canvas/WebGL interactive Control Flow Graph (CFG) viewer
 * [ ] Sleigh P-Code lifting & initial C-like decompiler output
-* [ ] Embedded `mlua` plugin host & API stabilization
+* [x] Embedded `mlua` plugin host & API stabilization
 * [ ] `PyO3` Python bindings & headless batch runner
