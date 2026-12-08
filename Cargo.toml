@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/chimera-core",
+    "crates/chimera-lua",
     "crates/chimera-cli",
 ]
 
@@ -14,11 +15,13 @@ repository = "https://github.com/your-username/chimera"
 
 [workspace.dependencies]
 chimera-core = { path = "crates/chimera-core" }
+chimera-lua = { path = "crates/chimera-lua" }
 capstone = "0.12"
 clap = { version = "4.5", features = ["derive"] }
 goblin = "0.9"
 iced-x86 = "1.21"
 memmap2 = "0.9"
+mlua = { version = "0.10", features = ["luau"] }
 rayon = "1.10"
 redb = "2.4"
 rmp-serde = "1.3"

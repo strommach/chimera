@@ -1,0 +1,13 @@
+[package]
+name = "chimera-lua"
+description = "Embedded sandboxed Luau scripting host and plugin API for Chimera"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chimera-core.workspace = true
+mlua.workspace = true
+thiserror.workspace = true
