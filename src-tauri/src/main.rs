@@ -1,14 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
-mod viewport;
 
-use commands::AppState;
+use std::sync::Arc;
+
+use chimera_server::ChimeraSession;
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState::default())
+        .manage(Arc::new(ChimeraSession::new()))
         .invoke_handler(tauri::generate_handler![
             commands::open_target,
             commands::save_project,

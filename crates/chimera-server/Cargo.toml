@@ -1,0 +1,19 @@
+[package]
+name = "chimera-server"
+description = "Shared session backend, binary viewport encoder, Web UI HTTP server, and stdio MCP server for Chimera"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum.workspace = true
+chimera-core.workspace = true
+chimera-ir.workspace = true
+chimera-lua.workspace = true
+mime_guess.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
