@@ -132,4 +132,4 @@ for func in proj.functions:
 * [x] Canvas/WebGL interactive Control Flow Graph (CFG) viewer
 * [x] Sleigh P-Code lifting & initial C-like decompiler output
 * [x] Embedded `mlua` plugin host & API stabilization
-* [ ] `PyO3` Python bindings & headless batch runner
+* [x] `PyO3` Python bindings & headless batch runner
