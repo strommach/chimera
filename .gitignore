@@ -1,0 +1,27 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Frontend (Svelte / Node / Tauri)
+ui/node_modules/
+ui/dist/
+ui/build/
+ui/.svelte-kit/
+src-tauri/target/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.so
+
+# Chimera artifacts & scratch
+*.chimera
+*.chimera-wal
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
