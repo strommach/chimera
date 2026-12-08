@@ -1010,7 +1010,7 @@ fn finish_block(instructions: Vec<Instruction>) -> BasicBlock {
 
 pub(crate) fn resolve_function_name(image: &BinaryImage, entry: Addr) -> String {
     if let Some(sym) = image.symbol_at(entry) {
-        return sym.name.clone();
+        return crate::demangle::demangle_symbol(&sym.name);
     }
     if image.entry_point == Some(entry) {
         return "_entry".to_string();

@@ -275,7 +275,7 @@ impl Project {
         std::mem::take(&mut self.events)
     }
 
-    /// Resolves the best display name for `addr` (user rename -> function name -> binary symbol).
+    /// Resolves the best display name for `addr` (user rename -> function name -> demangled binary symbol).
     pub fn display_name(&self, addr: Addr) -> Option<String> {
         if let Some(name) = self.annotations.rename_at(addr) {
             return Some(name.to_string());
@@ -283,7 +283,19 @@ impl Project {
         if let Some(func) = self.analysis.as_ref().and_then(|a| a.function_at(addr)) {
             return Some(func.name.clone());
         }
-        self.image.symbol_at(addr).map(|s| s.name.clone())
+        self.image
+            .symbol_at(addr)
+            .map(|s| crate::demangle::demangle_symbol(&s.name))
+    }
+
+    /// Searches readable segments for a masked hex byte pattern (e.g., `"48 8b ?? 00"`).
+    pub fn search_pattern(
+        &self,
+        spec: &str,
+        max_results: usize,
+    ) -> Result<Vec<crate::search::PatternMatch>> {
+        let pat = crate::search::BytePattern::parse(spec)?;
+        Ok(crate::search::search_pattern(&self.image, &pat, max_results))
     }
 
     pub fn comment_at(&self, addr: Addr) -> Option<&str> {

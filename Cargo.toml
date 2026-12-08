@@ -22,6 +22,7 @@ chimera-ir = { path = "crates/chimera-ir" }
 chimera-lua = { path = "crates/chimera-lua" }
 capstone = "0.12"
 clap = { version = "4.5", features = ["derive"] }
+cpp_demangle = "0.6"
 goblin = "0.9"
 iced-x86 = "1.21"
 memmap2 = "0.9"
@@ -30,6 +31,7 @@ pyo3 = { version = "0.23", features = ["abi3-py39"] }
 rayon = "1.10"
 redb = "2.4"
 rmp-serde = "1.3"
+rustc-demangle = "0.1"
 rustc-hash = "2.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
