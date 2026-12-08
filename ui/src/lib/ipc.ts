@@ -210,6 +210,28 @@ export interface HexViewportFrame {
 
 const decoder = new TextDecoder();
 
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const text = await res.text().catch(() => res.statusText);
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+async function apiBytes(url: string): Promise<ArrayBuffer> {
+  const res = await fetch(url);
+  if (!res.ok) {
+    const text = await res.text().catch(() => res.statusText);
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return res.arrayBuffer();
+}
+
 export function formatHex(addr: number, width = 8): string {
   return '0x' + Math.max(0, addr).toString(16).padStart(width, '0');
 }
@@ -218,22 +240,37 @@ export function formatPerms(p: Permissions): string {
   return `${p.read ? 'r' : '-'}${p.write ? 'w' : '-'}${p.execute ? 'x' : '-'}`;
 }
 
+export async function getSessionStatus(): Promise<ProjectSummary | null> {
+  if (isTauriRuntime()) return null;
+  return apiJson<ProjectSummary | null>('/api/status');
+}
+
 export async function openTarget(
   path: string,
   arch?: string | null,
   raw = false,
   base = 0,
 ): Promise<ProjectSummary> {
-  return invoke<ProjectSummary>('open_target', {
-    path,
-    arch: arch || null,
-    raw,
-    base,
+  const payload = { path, arch: arch || null, raw, base };
+  if (isTauriRuntime()) {
+    return invoke<ProjectSummary>('open_target', payload);
+  }
+  return apiJson<ProjectSummary>('/api/open_target', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
   });
 }
 
 export async function saveProject(path: string): Promise<string> {
-  return invoke<string>('save_project', { path });
+  if (isTauriRuntime()) {
+    return invoke<string>('save_project', { path });
+  }
+  return apiJson<string>('/api/save_project', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
 }
 
 export async function listFunctions(
@@ -241,11 +278,19 @@ export async function listFunctions(
   offset = 0,
   limit = 250,
 ): Promise<FunctionPage> {
-  return invoke<FunctionPage>('list_functions', {
-    filter: filter || null,
-    offset,
-    limit,
+  if (isTauriRuntime()) {
+    return invoke<FunctionPage>('list_functions', {
+      filter: filter || null,
+      offset,
+      limit,
+    });
+  }
+  const qs = new URLSearchParams({
+    offset: String(offset),
+    limit: String(limit),
   });
+  if (filter) qs.set('filter', filter);
+  return apiJson<FunctionPage>(`/api/functions?${qs.toString()}`);
 }
 
 export async function listStrings(
@@ -253,19 +298,33 @@ export async function listStrings(
   offset = 0,
   limit = 250,
 ): Promise<StringPage> {
-  return invoke<StringPage>('list_strings', {
-    filter: filter || null,
-    offset,
-    limit,
+  if (isTauriRuntime()) {
+    return invoke<StringPage>('list_strings', {
+      filter: filter || null,
+      offset,
+      limit,
+    });
+  }
+  const qs = new URLSearchParams({
+    offset: String(offset),
+    limit: String(limit),
   });
+  if (filter) qs.set('filter', filter);
+  return apiJson<StringPage>(`/api/strings?${qs.toString()}`);
 }
 
 export async function getXrefs(addr: number): Promise<XrefBundle> {
-  return invoke<XrefBundle>('get_xrefs', { addr });
+  if (isTauriRuntime()) {
+    return invoke<XrefBundle>('get_xrefs', { addr });
+  }
+  return apiJson<XrefBundle>(`/api/xrefs?addr=${addr}`);
 }
 
 export async function lineForAddress(addr: number): Promise<number | null> {
-  return invoke<number | null>('line_for_address', { addr });
+  if (isTauriRuntime()) {
+    return invoke<number | null>('line_for_address', { addr });
+  }
+  return apiJson<number | null>(`/api/line_for_address?addr=${addr}`);
 }
 
 export async function applyAnnotation(
@@ -273,47 +332,77 @@ export async function applyAnnotation(
   addr: number,
   value: string | null,
 ): Promise<MutationStatus> {
-  return invoke<MutationStatus>('apply_annotation', { kind, addr, value });
+  const payload = { kind, addr, value };
+  if (isTauriRuntime()) {
+    return invoke<MutationStatus>('apply_annotation', payload);
+  }
+  return apiJson<MutationStatus>('/api/annotation', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function undoAnnotation(): Promise<MutationStatus> {
-  return invoke<MutationStatus>('undo_annotation');
+  if (isTauriRuntime()) {
+    return invoke<MutationStatus>('undo_annotation');
+  }
+  return apiJson<MutationStatus>('/api/undo', { method: 'POST' });
 }
 
 export async function redoAnnotation(): Promise<MutationStatus> {
-  return invoke<MutationStatus>('redo_annotation');
+  if (isTauriRuntime()) {
+    return invoke<MutationStatus>('redo_annotation');
+  }
+  return apiJson<MutationStatus>('/api/redo', { method: 'POST' });
 }
 
 export async function runLuaScript(path: string): Promise<PluginRunOutput> {
-  return invoke<PluginRunOutput>('run_lua_script', { path });
+  if (isTauriRuntime()) {
+    return invoke<PluginRunOutput>('run_lua_script', { path });
+  }
+  return apiJson<PluginRunOutput>('/api/run_lua', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
 }
 
 export async function getFunctionCfg(addr: number): Promise<CfgLayout | null> {
-  return invoke<CfgLayout | null>('get_function_cfg', { addr });
+  if (isTauriRuntime()) {
+    return invoke<CfgLayout | null>('get_function_cfg', { addr });
+  }
+  return apiJson<CfgLayout | null>(`/api/cfg?addr=${addr}`);
 }
 
 export async function decompileFunction(addr: number): Promise<DecompiledFunction | null> {
-  return invoke<DecompiledFunction | null>('decompile_function', { addr });
+  if (isTauriRuntime()) {
+    return invoke<DecompiledFunction | null>('decompile_function', { addr });
+  }
+  return apiJson<DecompiledFunction | null>(`/api/decompile?addr=${addr}`);
 }
 
 export async function searchBytesPattern(
   pattern: string,
   limit = 200,
 ): Promise<PatternMatch[]> {
-  return invoke<PatternMatch[]>('search_bytes_pattern', { pattern, limit });
+  if (isTauriRuntime()) {
+    return invoke<PatternMatch[]>('search_bytes_pattern', { pattern, limit });
+  }
+  const qs = new URLSearchParams({ pattern, limit: String(limit) });
+  return apiJson<PatternMatch[]>(`/api/search_pattern?${qs.toString()}`);
 }
 
 /**
- * Fetches a virtualized disassembly slice over Tauri raw binary IPC and decodes it via DataView.
+ * Fetches a virtualized disassembly slice over raw binary IPC (Tauri or HTTP) and decodes via DataView.
  */
 export async function readDisasmSlice(
   startLine: number,
   count: number,
 ): Promise<DisasmViewportFrame> {
-  const buf = await invoke<ArrayBuffer>('read_disasm_slice', {
-    startLine,
-    count,
-  });
+  const buf = isTauriRuntime()
+    ? await invoke<ArrayBuffer>('read_disasm_slice', { startLine, count })
+    : await apiBytes(`/api/disasm_slice?start_line=${startLine}&count=${count}`);
   return decodeDisasmFrame(buf);
 }
 
@@ -380,10 +469,12 @@ export function decodeDisasmFrame(buf: ArrayBuffer): DisasmViewportFrame {
 }
 
 /**
- * Fetches raw memory bytes over Tauri binary IPC for the virtualized hex viewer.
+ * Fetches raw memory bytes over raw binary IPC (Tauri or HTTP) for the virtualized hex viewer.
  */
 export async function readHexSlice(va: number, len: number): Promise<HexViewportFrame> {
-  const buf = await invoke<ArrayBuffer>('read_hex_slice', { va, len });
+  const buf = isTauriRuntime()
+    ? await invoke<ArrayBuffer>('read_hex_slice', { va, len })
+    : await apiBytes(`/api/hex_slice?va=${va}&len=${len}`);
   const view = new DataView(buf);
   const actualVa = Number(view.getBigUint64(0, true));
   const byteLen = view.getUint32(8, true);

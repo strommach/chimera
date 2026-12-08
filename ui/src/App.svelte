@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import CfgView from './components/CfgView.svelte';
   import DecompilerView from './components/DecompilerView.svelte';
@@ -9,7 +10,9 @@
   import {
     applyAnnotation,
     formatHex,
+    getSessionStatus,
     getXrefs,
+    isTauriRuntime,
     lineForAddress,
     listFunctions,
     listStrings,
@@ -50,10 +53,30 @@
   let navIndex = $state(-1);
 
   // Modal state
-  type ModalKind = 'goto' | 'rename' | 'comment' | 'open_path' | null;
+  type ModalKind = 'goto' | 'rename' | 'comment' | 'open_path' | 'save_path' | 'run_lua_path' | null;
   let modalKind = $state<ModalKind>(null);
   let modalInput = $state('');
   let modalInputEl: HTMLInputElement | undefined = $state();
+
+  // In Web UI mode (`chimera serve <binary>`), hydrate an already-open backend session on mount.
+  onMount(() => {
+    if (isTauriRuntime()) return;
+    void (async () => {
+      try {
+        const existing = await getSessionStatus();
+        if (existing) {
+          summary = existing;
+          await refreshLists();
+          const startAddr = existing.entry_point ?? functions[0]?.entry ?? existing.image_base;
+          await navigateTo(startAddr, true);
+          refreshTick += 1;
+          statusMsg = `Connected to Web UI session (${existing.format} ${existing.arch}, ${existing.function_count} functions)`;
+        }
+      } catch (err) {
+        errorMsg = String(err);
+      }
+    })();
+  });
 
   $effect(() => {
     if (modalKind !== null && modalInputEl) {
@@ -113,6 +136,10 @@
   }
 
   async function handleOpenDialog() {
+    if (!isTauriRuntime()) {
+      openModal('open_path');
+      return;
+    }
     try {
       const picked = await openDialog({
         multiple: false,
@@ -126,8 +153,23 @@
     }
   }
 
+  async function saveToPath(dest: string) {
+    if (!summary) return;
+    try {
+      const saved = await saveProject(dest);
+      summary = { ...summary, store_path: saved };
+      statusMsg = `Saved project to ${saved}`;
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
   async function handleSaveDialog() {
     if (!summary) return;
+    if (!isTauriRuntime()) {
+      openModal('save_path');
+      return;
+    }
     try {
       const defaultPath = summary.store_path ?? `${summary.path}.chimera`;
       const picked = await saveDialog({
@@ -136,10 +178,28 @@
         filters: [{ name: 'Chimera Project', extensions: ['chimera'] }],
       });
       if (typeof picked === 'string' && picked.length > 0) {
-        const saved = await saveProject(picked);
-        summary = { ...summary, store_path: saved };
-        statusMsg = `Saved project to ${saved}`;
+        await saveToPath(picked);
       }
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function runPluginPath(scriptPath: string) {
+    if (!summary) return;
+    try {
+      const out = await runLuaScript(scriptPath);
+      pluginLogs = [...pluginLogs, ...out.logs];
+      summary = {
+        ...summary,
+        can_undo: out.can_undo,
+        can_redo: out.can_redo,
+        total_disasm_lines: out.total_disasm_lines,
+      };
+      await refreshLists();
+      await refreshSelectionXrefs(selectedAddr);
+      refreshTick += 1;
+      statusMsg = `Executed ${out.hooks_executed} Luau hook(s) from ${scriptPath}`;
     } catch (err) {
       errorMsg = String(err);
     }
@@ -147,6 +207,10 @@
 
   async function handleRunPlugin() {
     if (!summary) return;
+    if (!isTauriRuntime()) {
+      openModal('run_lua_path');
+      return;
+    }
     try {
       const picked = await openDialog({
         multiple: false,
@@ -154,18 +218,7 @@
         filters: [{ name: 'Luau / Lua Script', extensions: ['lua', 'luau'] }],
       });
       if (typeof picked === 'string' && picked.length > 0) {
-        const out = await runLuaScript(picked);
-        pluginLogs = [...pluginLogs, ...out.logs];
-        summary = {
-          ...summary,
-          can_undo: out.can_undo,
-          can_redo: out.can_redo,
-          total_disasm_lines: out.total_disasm_lines,
-        };
-        await refreshLists();
-        await refreshSelectionXrefs(selectedAddr);
-        refreshTick += 1;
-        statusMsg = `Executed ${out.hooks_executed} Luau hook(s) from ${picked}`;
+        await runPluginPath(picked);
       }
     } catch (err) {
       errorMsg = String(err);
@@ -263,6 +316,10 @@
       modalInput = selectedAddr > 0 ? formatHex(selectedAddr) : '0x';
     } else if (kind === 'open_path') {
       modalInput = '/bin/ls';
+    } else if (kind === 'save_path') {
+      modalInput = summary?.store_path ?? (summary ? `${summary.path}.chimera` : 'analysis.chimera');
+    } else if (kind === 'run_lua_path') {
+      modalInput = './plugins/find_crypto_constants.lua';
     }
   }
 
@@ -274,6 +331,10 @@
 
     if (kind === 'open_path' && val) {
       await loadTargetPath(val);
+    } else if (kind === 'save_path' && val) {
+      await saveToPath(val);
+    } else if (kind === 'run_lua_path' && val) {
+      await runPluginPath(val);
     } else if (kind === 'goto' && val) {
       const parsed = val.startsWith('0x') || val.startsWith('0X')
         ? parseInt(val.slice(2), 16)
@@ -521,6 +582,8 @@
         {:else if modalKind === 'rename'}Rename {formatHex(selectedAddr)}
         {:else if modalKind === 'comment'}Comment at {formatHex(selectedAddr)}
         {:else if modalKind === 'open_path'}Open Binary or .chimera Path
+        {:else if modalKind === 'save_path'}Save .chimera Project Path
+        {:else if modalKind === 'run_lua_path'}Run Sandboxed Luau Script Path
         {/if}
       </div>
       <form
