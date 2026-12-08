@@ -3,6 +3,7 @@
 
 pub mod analysis;
 pub mod annotations;
+pub mod cfg_layout;
 pub mod disasm;
 pub mod error;
 pub mod export;
@@ -18,6 +19,9 @@ pub use analysis::{
     XrefKind,
 };
 pub use annotations::{Annotations, ProjectEvent, ProjectMutation, UndoEntry, UndoStack};
+pub use cfg_layout::{
+    layout_function_cfg, CfgInsnLine, CfgLayout, CfgLayoutEdge, CfgLayoutNode, LayoutConfig,
+};
 pub use disasm::{create_disassembler, Disassembler, FlowKind, Instruction, PcRelHint};
 pub use error::{ChimeraError, Result};
 pub use export::{export_analysis_json, export_function_dot, AnalysisReport};
