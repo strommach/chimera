@@ -10,6 +10,7 @@ use chimera_core::{
 };
 use chimera_ir::decompile_function;
 use chimera_lua::{PluginHost, SandboxConfig};
+use chimera_server::{run_mcp_stdio, ChimeraSession};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -173,6 +174,21 @@ enum Command {
         json: bool,
     },
 
+    /// Start a native stdio Model Context Protocol (MCP) server for AI models.
+    Mcp {
+        /// Optional target binary or .chimera project to pre-open on startup.
+        target: Option<PathBuf>,
+        /// Architecture hint (x86, x86_64, aarch64) when pre-opening a target.
+        #[arg(long)]
+        arch: Option<Arch>,
+        /// Treat pre-opened target as a raw flat binary blob.
+        #[arg(long)]
+        raw: bool,
+        /// Base virtual address for pre-opened raw binary (hex, e.g. 0x1000).
+        #[arg(long, default_value = "0x0", value_parser = parse_hex_addr)]
+        base: Addr,
+    },
+
     /// View or incrementally edit annotations in a saved .chimera project database.
     Annotate {
         /// Path to a saved .chimera project database.
@@ -268,6 +284,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             limit,
             json,
         } => cmd_search(target, &pattern, limit, json),
+        Command::Mcp {
+            target,
+            arch,
+            raw,
+            base,
+        } => cmd_mcp(target, arch, raw, base),
         Command::Annotate {
             project,
             binary,
@@ -739,6 +761,27 @@ fn cmd_search(
         println!("  0x{:016x}  {:<12}  {}", m.addr, m.segment, hex.join(" "));
     }
     Ok(())
+}
+
+fn cmd_mcp(
+    target: Option<PathBuf>,
+    arch: Option<Arch>,
+    raw: bool,
+    base: Addr,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let session = Arc::new(ChimeraSession::new());
+    if let Some(path) = target {
+        let arch_str = arch.map(|a| a.to_string());
+        session
+            .open_target(path.display().to_string(), arch_str, Some(raw), Some(base))
+            .map_err(io_err)?;
+    }
+    run_mcp_stdio(session)?;
+    Ok(())
+}
+
+fn io_err(msg: String) -> std::io::Error {
+    std::io::Error::other(msg)
 }
 
 #[allow(clippy::too_many_arguments)]
