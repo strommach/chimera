@@ -8,13 +8,17 @@ Chimera separates its static analysis engine from presentation and automation la
 chimera/
 ├── crates/
 │   ├── chimera-core/   # Loaders, AddressSpace, disassemblers, CFG/xref analysis, strings, redb storage, CFG layout, DOT/JSON export
-│   ├── chimera-ir/     # P-Code IR, x86/x86_64 & AArch64 lifters, IR optimizer, C pseudocode decompiler
+│   ├── chimera-ir/     # P-Code IR, x86/x86_64 & AArch64 lifters, dominator-tree SSA optimizer, C pseudocode decompiler
 │   ├── chimera-lua/    # Sandboxed Luau plugin host (mlua) and Project/Function/Xref userdata bindings
 │   ├── chimera-py/     # PyO3 Python bindings (ABI3, Python 3.9+) with type stubs (.pyi)
-│   └── chimera-cli/    # Standalone headless CLI (clap)
-├── src-tauri/          # Tauri v2 backend, AppState, JSON commands, and binary IPC viewport encoders
-├── ui/                 # Svelte 5 + TypeScript + Vite frontend (virtualized disasm/hex, 2D Canvas CFG, decompiler)
+│   ├── chimera-server/ # Shared ChimeraSession, binary viewport encoders, embedded Axum Web UI, and stdio MCP server
+│   └── chimera-cli/    # Unified `chimera` / `chimera-cli` binary (headless CLI, `serve` Web UI, `mcp` server)
+├── src-tauri/          # Thin Tauri v2 desktop wrapper delegating to `chimera-server::ChimeraSession`
+├── ui/                 # Svelte 5 + TypeScript + Vite frontend (dual Tauri IPC + HTTP Web UI transport)
 ├── plugins/            # Built-in Luau scripts (find_crypto_constants.lua, highlight_calls.lua)
+├── skills/             # AI agent reverse engineering skill (`chimera-re/SKILL.md`) and MCP config
+├── packaging/          # Homebrew formula template
+├── scripts/            # Source install script (`install.sh`)
 └── docs/               # Project documentation
 ```
 

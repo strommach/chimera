@@ -6,7 +6,8 @@ Welcome to the documentation for **Chimera**, a fast, memory-safe reverse engine
 
 | Guide | What It Covers |
 |---|---|
-| [Architecture Overview](./architecture.md) | Workspace crate layout, zero-copy binary loading (`memmap2` + `goblin`), parallel analysis engine, Sugiyama CFG layout, `redb` `.chimera` database schema, and Tauri raw binary IPC wire format. |
+| [Installation, Web UI, MCP & Skill](./installation-and-mcp.md) | One-command install scripts, Desktop bundles, Docker, Homebrew, `chimera serve` Web UI, `chimera mcp` server for AI models, and the `chimera-re` agent skill. |
+| [Architecture Overview](./architecture.md) | Workspace crate layout, zero-copy binary loading (`memmap2` + `goblin`), parallel analysis engine, Sugiyama CFG layout, `redb` `.chimera` database schema, and Tauri/HTTP raw binary IPC wire format. |
 | [P-Code IR & Decompiler](./ir-and-decompiler.md) | Custom P-Code IR model, x86/x86_64 and AArch64 lifters, optimization passes, C control-flow structuring, and current decompiler caveats. |
 | [CLI & Desktop GUI Guide](./cli-and-gui.md) | Complete `chimera-cli` command reference, building and launching the Tauri desktop app, workspace views, and keyboard shortcuts. |
 | [Scripting & Plugin Reference](./scripting-and-plugins.md) | Embedded sandboxed Luau plugin API (`chimera-lua`) and external PyO3 Python API (`chimera-py`), including sandbox limits and examples. |

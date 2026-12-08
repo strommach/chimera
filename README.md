@@ -9,7 +9,8 @@ Chimera is an open-source reverse engineering framework inspired by Ghidra and B
 
 * **Zero-Copy Headless Analysis Core (`chimera-core`):** Memory-mapped binary loading (`memmap2`) paired with work-stealing parallel disassembly, Mach-O/ELF/PE import stub/PLT/IAT resolution, `.pdata`/`.eh_frame` unwind-table function discovery, jump-table switch recovery, C++/Rust demangling, masked hex pattern search, and cross-reference (xref) resolution via `rayon`.
 * **Multi-Architecture Disassembly & Decompilation (`chimera-ir`):** Native support for PE, ELF, Mach-O (including Fat/Universal slices), and raw blobs (`goblin`), high-throughput x86/x64 decoding (`iced-x86`), AArch64 disassembly (`capstone`), and custom P-Code IR lifting with Cooper-Harvey-Kennedy dominator-tree SSA (`Phi` nodes), calling-convention awareness (`SysV64`, `Win64`, `AAPCS64`), and structured C (`if`/`else`/`while`/`do-while`/`switch`) decompilation.
-* **Responsive Tauri Desktop UI (`chimera-ui`):** Lightweight native Svelte 5 shell with viewport-virtualized disassembly and hex views over raw binary IPC streaming, plus interactive 2D Canvas Control Flow Graph (CFG) rendering with minimap.
+* **Responsive Desktop App & Embedded Web UI (`chimera-ui` / `chimera serve`):** Lightweight Svelte 5 UI with viewport-virtualized disassembly and hex views over raw binary IPC/HTTP streaming, plus interactive 2D Canvas Control Flow Graph (CFG) rendering with minimap — runs natively via Tauri or in any browser via `chimera serve`.
+* **Native AI MCP Server & Agent Skill (`chimera mcp`):** Zero-dependency stdio Model Context Protocol server exposing 14 RE tools (disassemble, decompile, xrefs, pattern search, Luau scripts, undoable annotations, `.chimera` saves) paired with a ready-to-use `skills/chimera-re/SKILL.md`.
 * **Instant Project Persistence:** Embedded transactional storage (`redb`) for near-instant `.chimera` project saves, SHA-256 binary integrity checks, undo/redo annotations, and incremental database updates.
 * **Dual-Tier Plugin Ecosystem:**
   * **Embedded Luau (`mlua`):** Zero-dependency, memory- and step-sandboxed runtime compiled directly into the binary for analysis/load hooks (`on_binary_load`, `on_analysis_complete`) and automated annotation scripts.
@@ -51,23 +52,27 @@ chimera/
 * **Tauri System Dependencies:** Platform-specific WebView libraries (see [Tauri Prerequisites](https://tauri.app/start/prerequisites/))
 * **Optional (Python Plugins):** Python `3.10+` development headers (`python3-dev`)
 
-### Building from Source
+### Quick Install & Launch
 
 ```bash
-# 1. Clone the repository
-git clone https://github.com/your-username/chimera.git
-cd chimera
+# Build & install unified `chimera` binary (CLI + Web UI + MCP) into ~/.local/bin
+./scripts/install.sh --skill
 
-# 2. Install frontend dependencies
-cd ui && pnpm install && cd ..
+# 1. Headless CLI
+chimera analyze /bin/ls --output ls.chimera
+chimera decompile ls.chimera
 
-# 3. Run the desktop application in development mode
-cargo tauri dev
+# 2. Interactive Web UI in your browser
+chimera serve ls.chimera --open
 
-# 4. (Optional) Build the standalone headless CLI
-cargo build --release -p chimera-cli
+# 3. Native stdio MCP server for AI models
+chimera mcp
 
+# 4. Native Tauri Desktop App
+make desktop
 ```
+
+See [docs/installation-and-mcp.md](./docs/installation-and-mcp.md) for Docker, Homebrew, GitHub Release installers, and MCP client setup.
 
 ## Usage
 

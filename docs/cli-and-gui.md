@@ -104,9 +104,25 @@ chimera-cli decompile ls.chimera -f _entry --pcode
 
 ```bash
 # Search readable segments using wildcard bytes (`??`, `?`, or `*`)
-chimera-cli search /bin/ls "31 00 00 90 ?? ?? ?? 91" --limit 20
-chimera-cli search ./target.elf "48 8b ?? 00 00 00" --json
+chimera search /bin/ls "31 00 00 90 ?? ?? ?? 91" --limit 20
+chimera search ./target.elf "48 8b ?? 00 00 00" --json
 ```
+
+#### `serve` — Launch Embedded Web UI
+
+```bash
+chimera serve /bin/ls --port 8080 --open
+chimera serve ls.chimera --host 127.0.0.1 --port 8080
+```
+
+#### `mcp` — Run Native Stdio MCP Server
+
+```bash
+chimera mcp
+chimera mcp /bin/ls --arch aarch64
+```
+
+See [Installation, Web UI, MCP & Skill](./installation-and-mcp.md) for client configuration and tool schemas.
 
 #### `annotate` — View or Edit `.chimera` Project Annotations
 
