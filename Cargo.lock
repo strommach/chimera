@@ -463,8 +463,10 @@ dependencies = [
  "chimera-core",
  "chimera-ir",
  "chimera-lua",
+ "chimera-server",
  "clap",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

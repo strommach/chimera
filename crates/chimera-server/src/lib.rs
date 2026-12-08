@@ -4,6 +4,7 @@
 pub mod mcp;
 pub mod session;
 pub mod viewport;
+pub mod web;
 
 pub use mcp::{run_mcp_io, run_mcp_stdio};
 pub use session::{
@@ -11,3 +12,4 @@ pub use session::{
     StringPage, XrefBundle, XrefItem,
 };
 pub use viewport::{encode_hex_frame, DisasmListingIndex, FlowTag, RowKind};
+pub use web::{build_router, serve_web_ui};
