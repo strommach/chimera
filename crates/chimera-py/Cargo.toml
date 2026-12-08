@@ -1,0 +1,21 @@
+[package]
+name = "chimera-py"
+description = "PyO3 Python bindings for Chimera's headless reverse engineering engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "chimera"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+chimera-core.workspace = true
+chimera-ir.workspace = true
+pyo3.workspace = true
