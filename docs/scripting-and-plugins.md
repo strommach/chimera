@@ -31,13 +31,14 @@ By default:
 | `chimera.version` | `string` | Crate version string (e.g., `"0.1.0"`). |
 | `chimera.log(msg)` | `(string) -> ()` | Appends a log line to the plugin run report / GUI console. |
 | `chimera.hex(addr)` | `(integer) -> string` | Formats an address as lowercase `"0x..."`. |
-| `chimera.on_analysis_complete(fn)` | `(function(project)) -> ()` | Registers a lifecycle callback invoked with a `Project` handle. |
+| `chimera.on_binary_load(fn)` | `(function(project)) -> ()` | Registers a lifecycle callback invoked when a binary is loaded. |
+| `chimera.on_analysis_complete(fn)` | `(function(project)) -> ()` | Registers a lifecycle callback invoked after analysis completes. |
 
 ### `Project` Userdata Methods
 
 - **Metadata**: `arch()`, `format()`, `entry_point()`, `image_base()`, `segments()`, `sections()`
 - **Queries**: `functions()`, `function_at(addr)`, `function_by_name(name)`, `strings()`, `xrefs_to(addr)`, `xrefs_from(addr)`
-- **Memory & Search**: `read_bytes(addr, len)` *(returns byte string or `nil`)*, `read_u8(addr)`, `read_u16(addr)`, `read_u32(addr)`, `read_u64(addr)`, `find_bytes(pattern)` *(returns array of matching VAs across readable segments)*
+- **Memory & Search**: `read_bytes(addr, len)` *(returns byte string or `nil`)*, `read_u8(addr)`, `read_u16(addr)`, `read_u32(addr)`, `read_u64(addr)`, `find_bytes(pattern)` *(exact byte string)*, `find_pattern(spec)` *(wildcard hex pattern like `"48 8b ?? 00"`)*
 - **Annotations (undoable & auto-persisted if DB attached)**:
   - `rename(addr, name)`, `set_comment(addr, comment)`, `set_color(addr, hex)`, `set_bookmark(addr, label)`
   - `display_name(addr)`, `comment_at(addr)`, `color_at(addr)`, `bookmark_at(addr)`
@@ -95,6 +96,7 @@ python3 -m unittest discover -s tests
 | `chimera.open_binary` | `(path, arch=None, raw=False, base=0) -> Project` | Opens an ELF/Mach-O/PE/raw file or `.chimera` project automatically. |
 | `chimera.open_project` | `(path, binary=None) -> Project` | Opens a saved `.chimera` `redb` database with optional backing binary override. |
 | `chimera.from_bytes` | `(data, arch="x86_64", raw=True, base=0) -> Project` | Loads raw shellcode or a container binary directly from `bytes`. |
+| `chimera.demangle` | `(name) -> str` | Demangles a Rust (legacy/v0) or Itanium C++ symbol name. |
 
 ### `Project` API
 
@@ -103,7 +105,7 @@ python3 -m unittest discover -s tests
 - **Analysis & Decompilation (GIL-releasing)**:
   - `analyze(min_string_len=4)` — releases the Python GIL while `rayon` runs across CPU cores.
   - `decompile(addr) -> DecompiledFunction` — releases the GIL and returns `.func_entry`, `.func_name`, `.signature`, `.code`, `.pcode`, `.lines`.
-- **Queries & Memory**: `function_at(addr)`, `function_by_name(name)`, `xrefs_to(addr)`, `xrefs_from(addr)`, `read_bytes(addr, length)`, `read_u32(addr)`, `read_u64(addr)`.
+- **Queries & Memory**: `function_at(addr)`, `function_by_name(name)`, `xrefs_to(addr)`, `xrefs_from(addr)`, `read_bytes(addr, length)`, `read_u32(addr)`, `read_u64(addr)`, `search_pattern(pattern, limit=1000)` *(GIL-releasing masked hex search)*.
 - **Annotations & Persistence**: `rename(addr, name)`, `set_comment(addr, text)`, `set_color(addr, hex)`, `set_bookmark(addr, label)`, `display_name(addr)`, `comment_at(addr)`, `color_at(addr)`, `bookmark_at(addr)`, `undo()`, `redo()`, `save(path=None)`, `close()`, `export_json()`.
 
 ### `Function` API

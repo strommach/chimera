@@ -100,6 +100,14 @@ chimera-cli decompile ls.chimera -f _entry
 chimera-cli decompile ls.chimera -f _entry --pcode
 ```
 
+#### `search` — Masked Hex Byte-Pattern Search
+
+```bash
+# Search readable segments using wildcard bytes (`??`, `?`, or `*`)
+chimera-cli search /bin/ls "31 00 00 90 ?? ?? ?? 91" --limit 20
+chimera-cli search ./target.elf "48 8b ?? 00 00 00" --json
+```
+
 #### `annotate` — View or Edit `.chimera` Project Annotations
 
 ```bash

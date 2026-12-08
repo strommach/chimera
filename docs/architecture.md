@@ -44,10 +44,12 @@ chimera/
 
 - **Zero-Copy Backing**: `load_file()` maps files read-only via `memmap2::Mmap` wrapped in `Arc<BinaryBacking>`. `load_bytes()` supports owned `Vec<u8>` buffers for tests and Python byte streams.
 - **Container Parsing**: `goblin::Object::parse` handles:
-  - **ELF**: Maps `PT_LOAD` segments, allocated sections, `syms` + `dynsyms`, and `e_entry`.
-  - **Mach-O**: Supports single-arch and Fat/Universal binaries (selecting `arch_hint` or defaulting to host arch), skips `__PAGEZERO`, extracts `__TEXT`/`__DATA` segments & sections, parses `LC_FUNCTION_STARTS` (ULEB128 delta-encoded offsets), nlist symbols, dyld exports, and imports.
-  - **PE**: Maps COFF sections, exports, imports (`dll!name`), and `entry`.
+  - **ELF**: Maps `PT_LOAD` segments, allocated sections, `syms` + `dynsyms`, `e_entry`, parses `.eh_frame` DWARF CFI FDEs (`unwind.rs`) for stripped binaries, and resolves `.plt`/`.plt.sec`/`.plt.got` thunks via `pltrelocs`/`dynrelas`/`dynrels`.
+  - **Mach-O**: Supports single-arch and Fat/Universal binaries (selecting `arch_hint` or defaulting to host arch), skips `__PAGEZERO`, extracts `__TEXT`/`__DATA` segments & sections, parses `LC_FUNCTION_STARTS` (ULEB128 delta-encoded offsets), nlist symbols, dyld exports, imports, and resolves `__stubs` / `__auth_stubs` via both `LC_DYSYMTAB` indirect symbol tables and GOT-slot thunk decoding.
+  - **PE**: Maps COFF sections, exports, imports (`dll!name`), `entry`, parses `.pdata` (`RUNTIME_FUNCTION` entries for x86_64/ARM64 via `unwind.rs`), and resolves IAT indirect jump thunks to imported names.
   - **Raw**: Treats input as a single `RWX` code segment mapped at `LoadOptions.base_addr` with `arch_hint` (defaults to `x86_64`).
+- **Symbol Demangling (`demangle.rs`)**: Automatically demangles Rust (legacy + v0) and C++ (Itanium ABI, including Mach-O `__Z`/`__R` prefixes) symbol names while leaving plain C names intact.
+- **Masked Byte-Pattern Search (`search.rs`)**: `BytePattern` compiles wildcard hex strings (e.g., `"48 8b ?? 00 ??"`) and scans all readable segments in parallel via `rayon`.
 - **`AddressSpace`**:
   - Maintains sorted `segments` and `sections` for `O(log N)` binary-search lookups (`segment_at`, `section_at`).
   - `slice_at(va, max_len)` returns a zero-copy `&[u8]` slice of file-backed bytes.
@@ -72,7 +74,7 @@ All architectures implement the `Disassembler` trait (`decode_one`, `decode_line
 3. **Iterative Parallel Recursive Descent**:
    - Runs up to `max_discovery_rounds` (default `4`) rounds.
    - Each round fans out over pending function entry addresses with `rayon::par_iter`.
-   - Per function, a BFS worklist decodes instructions (stopping at another known function entry, traps, returns, or `max_blocks_per_function = 4096`), partitions instructions into `BasicBlock`s at leaders/terminators, builds `CfgEdge`s (`Fallthrough`, `ConditionalTrue`, `ConditionalFalse`, `Unconditional`), and resolves intra-block xrefs (`Call`, `Jump`, `Data`, `String`) including AArch64 `ADRP+ADD` / `ADRP+LDR` page+offset pairs.
+   - Per function, a BFS worklist decodes instructions (stopping at another known function entry, traps, returns, or `max_blocks_per_function = 4096`), recovers x86/x86_64 and AArch64 switch jump tables on indirect branches (`JumpTable` + `EdgeKind::Switch`), partitions instructions into `BasicBlock`s at leaders/terminators, builds `CfgEdge`s (`Fallthrough`, `ConditionalTrue`, `ConditionalFalse`, `Unconditional`, `Switch`), and resolves intra-block xrefs (`Call`, `Jump`, `Data`, `String`) including AArch64 `ADRP+ADD` / `ADRP+LDR` page+offset pairs.
    - Newly discovered direct call targets and tail-call targets feed into the next round.
 4. **Indexing**: `AnalysisResult` builds `FxHashMap` indices for `O(1)` lookup of `function_at`, `xrefs_to`, `xrefs_from`, and `string_at`.
 

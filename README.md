@@ -7,13 +7,15 @@ Chimera is an open-source reverse engineering framework inspired by Ghidra and B
 
 ## Key Features
 
-* **Zero-Copy Headless Analysis Core (`chimera-core`):** Memory-mapped binary loading (`memmap2`) paired with work-stealing parallel disassembly and cross-reference (xref) resolution via `rayon`.
-* **Multi-Architecture Disassembly & Lifting:** Native support for PE, ELF, and Mach-O formats (`goblin`), high-throughput x86/x64 decoding (`iced-x86`), multi-arch disassembly (`capstone`), and Sleigh-based P-Code lifting for intermediate representation (IR) analysis and decompilation.
-* **Responsive Tauri Desktop UI (`chimera-ui`):** Lightweight native shell with viewport-virtualized disassembly/hex views, raw binary IPC streaming, and hardware-accelerated Control Flow Graph (CFG) rendering.
-* **Instant Project Persistence:** Embedded transactional storage (`redb` / SQLite) for near-instant project saves, function annotations, custom types, and incremental database updates.
+* **Zero-Copy Headless Analysis Core (`chimera-core`):** Memory-mapped binary loading (`memmap2`) paired with work-stealing parallel disassembly, Mach-O/ELF/PE import stub/PLT/IAT resolution, `.pdata`/`.eh_frame` unwind-table function discovery, jump-table switch recovery, C++/Rust demangling, masked hex pattern search, and cross-reference (xref) resolution via `rayon`.
+* **Multi-Architecture Disassembly & Decompilation (`chimera-ir`):** Native support for PE, ELF, Mach-O (including Fat/Universal slices), and raw blobs (`goblin`), high-throughput x86/x64 decoding (`iced-x86`), AArch64 disassembly (`capstone`), and custom P-Code IR lifting with Cooper-Harvey-Kennedy dominator-tree SSA (`Phi` nodes), calling-convention awareness (`SysV64`, `Win64`, `AAPCS64`), and structured C (`if`/`else`/`while`/`do-while`/`switch`) decompilation.
+* **Responsive Tauri Desktop UI (`chimera-ui`):** Lightweight native Svelte 5 shell with viewport-virtualized disassembly and hex views over raw binary IPC streaming, plus interactive 2D Canvas Control Flow Graph (CFG) rendering with minimap.
+* **Instant Project Persistence:** Embedded transactional storage (`redb`) for near-instant `.chimera` project saves, SHA-256 binary integrity checks, undo/redo annotations, and incremental database updates.
 * **Dual-Tier Plugin Ecosystem:**
-  * **Embedded Lua (`mlua`):** Zero-dependency, sandboxed runtime compiled directly into the binary for fast UI extensions, custom loaders, and hot-path instruction hooks.
-  * **Python API (`PyO3`):** Full bindings to Chimera's analysis objects (`Project`, `Function`, `BasicBlock`, `Instruction`, `Xref`) for automated malware triage, symbolic execution, and batch workflows.
+  * **Embedded Luau (`mlua`):** Zero-dependency, memory- and step-sandboxed runtime compiled directly into the binary for analysis/load hooks (`on_binary_load`, `on_analysis_complete`) and automated annotation scripts.
+  * **Python API (`PyO3`):** Full GIL-releasing bindings to Chimera's analysis objects (`Project`, `Function`, `BasicBlock`, `Instruction`, `Xref`, `DecompiledFunction`) with `.pyi` type stubs for malware triage and batch workflows.
+
+See the [full documentation](./docs/README.md) for architecture internals, IR/decompiler details, CLI/GUI guides, scripting APIs, and a candid comparison with Ghidra.
 
 
 ## Architecture Overview
@@ -127,9 +129,10 @@ for func in proj.functions:
 ## Roadmap
 
 * [x] Project workspace & core binary loader architecture (`goblin` + `memmap2`)
-* [x] Parallel recursive-descent disassembler & xref engine (`iced-x86` / `capstone`)
-* [x] Virtualized disassembly & hex editor over Tauri binary IPC
-* [x] Canvas/WebGL interactive Control Flow Graph (CFG) viewer
-* [x] Sleigh P-Code lifting & initial C-like decompiler output
-* [x] Embedded `mlua` plugin host & API stabilization
-* [x] `PyO3` Python bindings & headless batch runner
+* [x] Parallel recursive-descent disassembler, xref engine, & jump-table recovery (`iced-x86` / `capstone`)
+* [x] Mach-O `__stubs`/`__auth_stubs`, ELF PLT, & PE IAT thunk resolution + `.pdata`/`.eh_frame` discovery
+* [x] Virtualized disassembly & hex viewer over Tauri binary IPC
+* [x] Interactive 2D Canvas Control Flow Graph (CFG) viewer with minimap
+* [x] P-Code IR lifting, dominator-tree SSA (`Phi` nodes), multi-ABI support, & structured C decompiler
+* [x] C++/Rust symbol demangling & parallel masked hex byte-pattern search
+* [x] Embedded sandboxed `mlua` (Luau) plugin host & `PyO3` Python bindings
