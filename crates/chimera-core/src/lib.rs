@@ -8,6 +8,7 @@ pub mod error;
 pub mod export;
 pub mod loader;
 pub mod memory;
+pub mod storage;
 pub mod strings;
 pub mod types;
 
@@ -21,6 +22,9 @@ pub use error::{ChimeraError, Result};
 pub use export::{export_analysis_json, export_function_dot, AnalysisReport};
 pub use loader::{load_bytes, load_file, LoadOptions};
 pub use memory::{AddressSpace, BinaryBacking, BinaryImage};
+pub use storage::{
+    compute_sha256, is_chimera_project_path, ProjectMeta, ProjectStore, SCHEMA_VERSION,
+};
 pub use strings::{extract_strings, ExtractedString, StringEncoding, StringOptions};
 pub use types::{
     Addr, Arch, BinaryFormat, Endianness, Permissions, Section, Segment, Symbol, SymbolKind,

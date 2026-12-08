@@ -142,7 +142,7 @@ pub struct AnalysisResult {
 }
 
 impl AnalysisResult {
-    fn from_parts(
+    pub(crate) fn from_parts(
         mut functions: Vec<Function>,
         mut xrefs: Vec<Xref>,
         strings: Vec<ExtractedString>,
