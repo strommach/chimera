@@ -8,6 +8,7 @@ use chimera_core::{
     create_disassembler, export_analysis_json, export_function_dot, extract_strings,
     is_chimera_project_path, Addr, AnalysisOptions, Arch, LoadOptions, Project, StringOptions,
 };
+use chimera_ir::decompile_function;
 use chimera_lua::{PluginHost, SandboxConfig};
 use clap::{Args, Parser, Subcommand};
 
@@ -146,6 +147,18 @@ enum Command {
         output: Option<PathBuf>,
     },
 
+    /// Lift a function to P-Code IR and emit structured C-like pseudocode.
+    Decompile {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Function name or entry address (defaults to entry point).
+        #[arg(short, long)]
+        function: Option<String>,
+        /// Print optimized P-Code IR instead of C pseudocode.
+        #[arg(long)]
+        pcode: bool,
+    },
+
     /// View or incrementally edit annotations in a saved .chimera project database.
     Annotate {
         /// Path to a saved .chimera project database.
@@ -230,6 +243,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             function,
             output,
         } => cmd_cfg(target, function, output),
+        Command::Decompile {
+            target,
+            function,
+            pcode,
+        } => cmd_decompile(target, function, pcode),
         Command::Annotate {
             project,
             binary,
@@ -650,6 +668,25 @@ fn cmd_cfg(
         );
     } else {
         print!("{dot}");
+    }
+
+    Ok(())
+}
+
+fn cmd_decompile(
+    target: TargetArgs,
+    function: Option<String>,
+    pcode: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut project = target.open_project()?;
+    ensure_analyzed(&mut project, &AnalysisOptions::default())?;
+    let func = resolve_function(&project, function.as_deref())?;
+    let dec = decompile_function(&project, func);
+
+    if pcode {
+        print!("{}", dec.pcode);
+    } else {
+        println!("{}", dec.code);
     }
 
     Ok(())
