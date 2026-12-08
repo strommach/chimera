@@ -4,6 +4,7 @@ members = [
     "crates/chimera-core",
     "crates/chimera-lua",
     "crates/chimera-cli",
+    "src-tauri",
 ]
 
 [workspace.package]

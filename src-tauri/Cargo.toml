@@ -1,0 +1,19 @@
+[package]
+name = "chimera-ui"
+description = "Tauri v2 native desktop shell and raw binary IPC backend for Chimera"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chimera-core.workspace = true
+chimera-lua.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
