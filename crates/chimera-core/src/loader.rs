@@ -236,8 +236,56 @@ fn load_elf(
     collect_syms(&elf_obj.syms, &elf_obj.strtab);
     collect_syms(&elf_obj.dynsyms, &elf_obj.dynstrtab);
 
+    // Collect GOT/PLT relocation slots (`pltrelocs`, `dynrelas`, `dynrels`) for PLT thunk resolution.
+    let mut import_slots: FxHashMap<Addr, String> = FxHashMap::default();
+    for reloc in elf_obj
+        .pltrelocs
+        .iter()
+        .chain(elf_obj.dynrelas.iter())
+        .chain(elf_obj.dynrels.iter())
+    {
+        if reloc.r_offset == 0 || reloc.r_sym == 0 {
+            continue;
+        }
+        let Some(sym) = elf_obj.dynsyms.get(reloc.r_sym) else {
+            continue;
+        };
+        let Some(name) = elf_obj.dynstrtab.get_at(sym.st_name) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        if import_slots
+            .entry(reloc.r_offset)
+            .or_insert_with(|| name.to_string())
+            == name
+        {
+            symbols.push(Symbol {
+                name: name.to_string(),
+                addr: reloc.r_offset,
+                size: None,
+                kind: SymbolKind::Import,
+                is_external: true,
+            });
+        }
+    }
+
     let len = backing.as_bytes().len();
     let address_space = AddressSpace::new(backing, 0, len, endianness, segments, sections)?;
+
+    if !import_slots.is_empty() {
+        let mut resolved_stubs = FxHashSet::default();
+        resolve_code_thunks_by_slot(
+            arch,
+            &address_space,
+            &import_slots,
+            &mut resolved_stubs,
+            &mut symbols,
+            |sec| sec.name.starts_with(".plt"),
+        );
+    }
+
     let entry_point = (elf_obj.entry != 0).then_some(elf_obj.entry);
 
     Ok(BinaryImage::new(
@@ -641,10 +689,15 @@ fn load_pe(
         });
     }
 
+    let mut import_slots: FxHashMap<Addr, String> = FxHashMap::default();
     for imp in &pe_obj.imports {
         let addr = image_base.saturating_add(imp.rva as u64);
+        let full_name = format!("{}!{}", imp.dll, imp.name);
+        if addr != 0 {
+            import_slots.entry(addr).or_insert_with(|| full_name.clone());
+        }
         symbols.push(Symbol {
-            name: format!("{}!{}", imp.dll, imp.name),
+            name: full_name,
             addr,
             size: None,
             kind: SymbolKind::Import,
@@ -655,6 +708,18 @@ fn load_pe(
     let entry_point = (pe_obj.entry != 0).then_some(image_base.saturating_add(pe_obj.entry as u64));
     let len = backing.as_bytes().len();
     let address_space = AddressSpace::new(backing, 0, len, endianness, segments, sections)?;
+
+    if !import_slots.is_empty() {
+        let mut resolved_stubs = FxHashSet::default();
+        resolve_code_thunks_by_slot(
+            arch,
+            &address_space,
+            &import_slots,
+            &mut resolved_stubs,
+            &mut symbols,
+            |sec| sec.is_code,
+        );
+    }
 
     Ok(BinaryImage::new(
         path,
@@ -1054,6 +1119,119 @@ mod tests {
         let (val, rest) = read_uleb128(&data).unwrap();
         assert_eq!(val, 624_485);
         assert_eq!(rest, &[0x00]);
+    }
+
+    #[test]
+    fn resolves_x86_64_plt_and_pe_iat_thunks_by_slot() {
+        // 0x1000: endbr64                  (f3 0f 1e fa)
+        // 0x1004: jmp qword ptr [rip+0x1f6] (ff 25 f6 01 00 00) -> 0x100a + 0x1f6 = 0x1200
+        // 0x100a: nop                      (90)
+        // 0x100b: jmp qword ptr [rip+0x1f7] (ff 25 f7 01 00 00) -> 0x1011 + 0x1f7 = 0x1208
+        let code = vec![
+            0xf3, 0x0f, 0x1e, 0xfa,
+            0xff, 0x25, 0xf6, 0x01, 0x00, 0x00,
+            0x90,
+            0xff, 0x25, 0xf7, 0x01, 0x00, 0x00,
+        ];
+        let backing = Arc::new(BinaryBacking::Owned(code.clone()));
+        let seg = Segment {
+            name: ".plt.sec".into(),
+            va_start: 0x1000,
+            va_size: code.len() as u64,
+            file_offset: 0,
+            file_size: code.len() as u64,
+            permissions: Permissions::RX,
+        };
+        let sec = Section {
+            name: ".plt.sec".into(),
+            segment_name: None,
+            va_start: 0x1000,
+            size: code.len() as u64,
+            file_offset: 0,
+            permissions: Permissions::RX,
+            is_code: true,
+        };
+        let space = AddressSpace::new(
+            backing,
+            0,
+            code.len(),
+            Endianness::Little,
+            vec![seg],
+            vec![sec],
+        )
+        .unwrap();
+
+        let mut slots = FxHashMap::default();
+        slots.insert(0x1200, "puts".to_string());
+        slots.insert(0x1208, "KERNEL32.dll!ExitProcess".to_string());
+
+        let mut resolved = FxHashSet::default();
+        let mut syms = Vec::new();
+        resolve_code_thunks_by_slot(
+            Arch::X86_64,
+            &space,
+            &slots,
+            &mut resolved,
+            &mut syms,
+            |_| true,
+        );
+
+        assert!(syms.iter().any(|s| s.addr == 0x1000 && s.name == "puts"));
+        assert!(syms
+            .iter()
+            .any(|s| s.addr == 0x100b && s.name == "KERNEL32.dll!ExitProcess"));
+    }
+
+    #[test]
+    fn resolves_aarch64_plt_thunk_by_slot() {
+        // 0x1000: adrp x16, #0x2000      (0xb0000010)
+        // 0x1004: ldr  x17, [x16, #0x18] (0xf9400e11)
+        // 0x1008: br   x17               (0xd61f0220)
+        let code: Vec<u8> = [0xb000_0010u32, 0xf940_0e11u32, 0xd61f_0220u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let backing = Arc::new(BinaryBacking::Owned(code.clone()));
+        let seg = Segment {
+            name: ".plt".into(),
+            va_start: 0x1000,
+            va_size: code.len() as u64,
+            file_offset: 0,
+            file_size: code.len() as u64,
+            permissions: Permissions::RX,
+        };
+        let sec = Section {
+            name: ".plt".into(),
+            segment_name: None,
+            va_start: 0x1000,
+            size: code.len() as u64,
+            file_offset: 0,
+            permissions: Permissions::RX,
+            is_code: true,
+        };
+        let space = AddressSpace::new(
+            backing,
+            0,
+            code.len(),
+            Endianness::Little,
+            vec![seg],
+            vec![sec],
+        )
+        .unwrap();
+
+        let mut slots = FxHashMap::default();
+        slots.insert(0x2018, "printf".to_string());
+        let mut resolved = FxHashSet::default();
+        let mut syms = Vec::new();
+        resolve_code_thunks_by_slot(
+            Arch::AArch64,
+            &space,
+            &slots,
+            &mut resolved,
+            &mut syms,
+            |_| true,
+        );
+        assert!(syms.iter().any(|s| s.addr == 0x1000 && s.name == "printf"));
     }
 
     #[cfg(target_os = "macos")]
