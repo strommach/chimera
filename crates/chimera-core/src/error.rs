@@ -28,4 +28,10 @@ pub enum ChimeraError {
 
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+
+    #[error("storage error: {0}")]
+    Storage(String),
+
+    #[error("binary fingerprint mismatch: project expects {expected}, got {actual}")]
+    BinaryMismatch { expected: String, actual: String },
 }
