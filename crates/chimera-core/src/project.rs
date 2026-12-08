@@ -177,6 +177,11 @@ impl Project {
         self.store.as_ref().map(ProjectStore::path)
     }
 
+    /// Detaches and closes the underlying `redb` store handle, releasing its file lock.
+    pub fn detach_store(&mut self) {
+        self.store = None;
+    }
+
     /// Applies an annotation mutation, records undo history, incrementally persists to `redb`
     /// (if attached), and emits a [`ProjectEvent::AnnotationChanged`].
     pub fn apply(&mut self, mutation: ProjectMutation) -> Result<()> {
