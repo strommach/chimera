@@ -1,0 +1,19 @@
+[package]
+name = "chimera-core"
+description = "Zero-copy headless binary analysis, disassembly, CFG, and xref engine for Chimera"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+capstone.workspace = true
+goblin.workspace = true
+iced-x86.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
