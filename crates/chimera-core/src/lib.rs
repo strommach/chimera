@@ -8,13 +8,14 @@ pub mod error;
 pub mod export;
 pub mod loader;
 pub mod memory;
+pub mod project;
 pub mod storage;
 pub mod strings;
 pub mod types;
 
 pub use analysis::{
-    analyze_image, AnalysisOptions, AnalysisResult, BasicBlock, CfgEdge, EdgeKind, Function,
-    Project, Xref, XrefKind,
+    analyze_image, AnalysisOptions, AnalysisResult, BasicBlock, CfgEdge, EdgeKind, Function, Xref,
+    XrefKind,
 };
 pub use annotations::{Annotations, ProjectEvent, ProjectMutation, UndoEntry, UndoStack};
 pub use disasm::{create_disassembler, Disassembler, FlowKind, Instruction, PcRelHint};
@@ -22,6 +23,7 @@ pub use error::{ChimeraError, Result};
 pub use export::{export_analysis_json, export_function_dot, AnalysisReport};
 pub use loader::{load_bytes, load_file, LoadOptions};
 pub use memory::{AddressSpace, BinaryBacking, BinaryImage};
+pub use project::Project;
 pub use storage::{
     compute_sha256, is_chimera_project_path, ProjectMeta, ProjectStore, SCHEMA_VERSION,
 };

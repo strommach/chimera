@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
-use std::sync::Arc;
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -8,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::disasm::{create_disassembler, Disassembler, FlowKind, Instruction, PcRelHint};
 use crate::error::Result;
-use crate::loader::{load_bytes, load_file, LoadOptions};
 use crate::memory::BinaryImage;
 use crate::strings::{extract_strings, ExtractedString, StringOptions};
 use crate::types::{Addr, SymbolKind};
@@ -191,6 +188,13 @@ impl AnalysisResult {
             .and_then(|&i| self.functions.get(i))
     }
 
+    pub fn function_at_mut(&mut self, entry: Addr) -> Option<&mut Function> {
+        self.func_index
+            .get(&entry)
+            .copied()
+            .and_then(|i| self.functions.get_mut(i))
+    }
+
     pub fn function_by_name(&self, name: &str) -> Option<&Function> {
         self.functions.iter().find(|f| f.name == name)
     }
@@ -213,37 +217,6 @@ impl AnalysisResult {
         self.string_index
             .get(&addr)
             .and_then(|&i| self.strings.get(i))
-    }
-}
-
-/// Top-level workspace handle combining an immutable [`BinaryImage`] with its analysis state.
-#[derive(Debug, Clone)]
-pub struct Project {
-    pub image: Arc<BinaryImage>,
-    pub analysis: Option<AnalysisResult>,
-}
-
-impl Project {
-    pub fn open(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<Self> {
-        let image = Arc::new(load_file(path, opts)?);
-        Ok(Self {
-            image,
-            analysis: None,
-        })
-    }
-
-    pub fn from_bytes(bytes: Vec<u8>, opts: &LoadOptions) -> Result<Self> {
-        let image = Arc::new(load_bytes(bytes, None, opts)?);
-        Ok(Self {
-            image,
-            analysis: None,
-        })
-    }
-
-    pub fn analyze(&mut self, opts: &AnalysisOptions) -> Result<&AnalysisResult> {
-        let result = analyze_image(&self.image, opts)?;
-        self.analysis = Some(result);
-        Ok(self.analysis.as_ref().expect("just set"))
     }
 }
 
@@ -676,7 +649,7 @@ fn finish_block(instructions: Vec<Instruction>) -> BasicBlock {
     }
 }
 
-fn resolve_function_name(image: &BinaryImage, entry: Addr) -> String {
+pub(crate) fn resolve_function_name(image: &BinaryImage, entry: Addr) -> String {
     if let Some(sym) = image.symbol_at(entry) {
         return sym.name.clone();
     }
@@ -689,6 +662,8 @@ fn resolve_function_name(image: &BinaryImage, entry: Addr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loader::LoadOptions;
+    use crate::project::Project;
     use crate::types::Arch;
 
     #[test]
