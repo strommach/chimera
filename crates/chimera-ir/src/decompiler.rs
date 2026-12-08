@@ -428,7 +428,7 @@ impl<'a> CEmitter<'a> {
             }
 
             match op.opcode {
-                PcodeOpcode::Nop | PcodeOpcode::Branch => {}
+                PcodeOpcode::Nop | PcodeOpcode::Branch | PcodeOpcode::Phi => {}
 
                 PcodeOpcode::CBranch => {
                     if op.inputs.len() >= 2 {
