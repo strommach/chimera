@@ -126,8 +126,8 @@ for func in proj.functions:
 
 ## Roadmap
 
-* [ ] Project workspace & core binary loader architecture (`goblin` + `memmap2`)
-* [ ] Parallel recursive-descent disassembler & xref engine (`iced-x86` / `capstone`)
+* [x] Project workspace & core binary loader architecture (`goblin` + `memmap2`)
+* [x] Parallel recursive-descent disassembler & xref engine (`iced-x86` / `capstone`)
 * [ ] Virtualized disassembly & hex editor over Tauri binary IPC
 * [ ] Canvas/WebGL interactive Control Flow Graph (CFG) viewer
 * [ ] Sleigh P-Code lifting & initial C-like decompiler output
