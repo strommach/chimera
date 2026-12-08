@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use chimera_core::{Addr, EdgeKind, Function, Project};
+use chimera_core::{Addr, EdgeKind, Function, JumpTable, Project};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +39,7 @@ pub fn decompile_function(project: &Project, func: &Function) -> DecompiledFunct
     optimize_ir(&mut ir);
     let pcode = ir.format_pcode();
 
-    let mut emitter = CEmitter::new(project, &ir);
+    let mut emitter = CEmitter::new(project, &ir, &func.jump_tables);
     emitter.emit_function();
     let (signature, lines, code) = emitter.finish();
 
@@ -53,10 +53,18 @@ pub fn decompile_function(project: &Project, func: &Function) -> DecompiledFunct
     }
 }
 
+type SsaUseKey = (AddrSpace, i64, Option<String>, Option<u32>);
+
+fn ssa_use_key(vn: &Varnode) -> SsaUseKey {
+    (vn.space, vn.offset, vn.name.clone(), vn.ssa_ver)
+}
+
 struct CEmitter<'a> {
     project: &'a Project,
     ir: &'a IrFunction,
     block_map: FxHashMap<Addr, usize>,
+    jump_table_by_block: FxHashMap<Addr, &'a JumpTable>,
+    used_ssa_defs: FxHashSet<SsaUseKey>,
     param_names: FxHashMap<String, String>,
     lines: Vec<DecompiledLine>,
     visited: FxHashSet<Addr>,
@@ -65,13 +73,36 @@ struct CEmitter<'a> {
 }
 
 impl<'a> CEmitter<'a> {
-    fn new(project: &'a Project, ir: &'a IrFunction) -> Self {
+    fn new(project: &'a Project, ir: &'a IrFunction, jump_tables: &'a [JumpTable]) -> Self {
         let block_map: FxHashMap<Addr, usize> = ir
             .blocks
             .iter()
             .enumerate()
             .map(|(i, b)| (b.start, i))
             .collect();
+
+        // Map each block start VA to its terminating JumpTable (if any).
+        let mut jump_table_by_block: FxHashMap<Addr, &'a JumpTable> = FxHashMap::default();
+        for jt in jump_tables {
+            for blk in &ir.blocks {
+                if jt.branch_addr >= blk.start && jt.branch_addr < blk.end {
+                    jump_table_by_block.insert(blk.start, jt);
+                    break;
+                }
+            }
+        }
+
+        // Collect all read SSA varnode versions so unused call return values omit `x0 = ...`.
+        let mut used_ssa_defs: FxHashSet<SsaUseKey> = FxHashSet::default();
+        for blk in &ir.blocks {
+            for op in &blk.ops {
+                for inp in &op.inputs {
+                    if !inp.is_const() && inp.space != AddrSpace::Ram {
+                        used_ssa_defs.insert(ssa_use_key(inp));
+                    }
+                }
+            }
+        }
 
         let mut param_names = FxHashMap::default();
         for (idx, reg) in ir.params.iter().enumerate() {
@@ -97,6 +128,8 @@ impl<'a> CEmitter<'a> {
             project,
             ir,
             block_map,
+            jump_table_by_block,
+            used_ssa_defs,
             param_names,
             lines: Vec::new(),
             visited: FxHashSet::default(),
@@ -261,6 +294,62 @@ impl<'a> CEmitter<'a> {
                 self.emit_line(a, indent, s);
             }
 
+            // Handle recovered jump-table switch dispatch.
+            if let Some(&jt) = self.jump_table_by_block.get(&cur) {
+                // Remove the fallback tail-call comment if `render_block_body` emitted one for BranchInd.
+                if self
+                    .lines
+                    .last()
+                    .map(|l| l.text.ends_with("/* tail */"))
+                    .unwrap_or(false)
+                {
+                    self.lines.pop();
+                }
+
+                // Group case indices by target block in first-seen target order.
+                let mut grouped: Vec<(Addr, Vec<usize>)> = Vec::new();
+                for (case_idx, &target) in jt.targets.iter().enumerate() {
+                    if let Some((_, list)) = grouped.iter_mut().find(|(t, _)| *t == target) {
+                        list.push(case_idx);
+                    } else {
+                        grouped.push((target, vec![case_idx]));
+                    }
+                }
+                let unique_targets: Vec<Addr> = grouped.iter().map(|(t, _)| *t).collect();
+                let merge = self.find_multi_merge_point(&unique_targets, stop_at);
+                let selector = self.infer_switch_selector(blk);
+
+                self.emit_line(Some(jt.branch_addr), indent, format!("switch ({selector}) {{"));
+                for (target, case_indices) in grouped {
+                    for c in case_indices {
+                        self.emit_line(Some(target), indent + 1, format!("case {c}:"));
+                    }
+                    if Some(target) == merge {
+                        self.emit_line(Some(target), indent + 2, "break;");
+                    } else if self.visited.contains(&target) {
+                        self.goto_targets.insert(target);
+                        self.emit_line(Some(target), indent + 2, format!("goto loc_{target:x};"));
+                    } else {
+                        self.emit_region(target, merge.or(stop_at), indent + 2, depth + 1);
+                        let ends_with_ret = self
+                            .lines
+                            .last()
+                            .map(|l| l.text.starts_with("return") || l.text.starts_with("goto "))
+                            .unwrap_or(false);
+                        if !ends_with_ret {
+                            self.emit_line(Some(target), indent + 2, "break;");
+                        }
+                    }
+                }
+                self.emit_line(Some(jt.branch_addr), indent, "}");
+
+                if let Some(m) = merge {
+                    cur = m;
+                    continue;
+                }
+                return;
+            }
+
             // Handle block terminator / successors.
             if let Some((true_t, false_t)) = conditional_targets(blk) {
                 let cond_expr = cond_info
@@ -370,6 +459,64 @@ impl<'a> CEmitter<'a> {
             }
         }
         best.map(|(_, addr)| addr)
+    }
+
+    fn find_multi_merge_point(&self, targets: &[Addr], stop_at: Option<Addr>) -> Option<Addr> {
+        if targets.len() < 2 {
+            return None;
+        }
+        let target_set: FxHashSet<Addr> = targets.iter().copied().collect();
+        let dists: Vec<FxHashMap<Addr, usize>> = targets
+            .iter()
+            .map(|&t| self.bfs_distances(t, stop_at))
+            .collect();
+
+        let mut best: Option<(usize, Addr)> = None;
+        for (&node, &d0) in &dists[0] {
+            if target_set.contains(&node) && d0 == 0 {
+                // Skip if it's only a direct target unless ALL other arms reach it.
+                if !dists[1..].iter().all(|m| m.contains_key(&node)) {
+                    continue;
+                }
+            }
+            let mut sum = d0;
+            let mut all_reach = true;
+            for m in &dists[1..] {
+                if let Some(&d) = m.get(&node) {
+                    sum += d;
+                } else {
+                    all_reach = false;
+                    break;
+                }
+            }
+            if all_reach && best.map(|(s, _)| sum < s).unwrap_or(true) {
+                best = Some((sum, node));
+            }
+        }
+        best.map(|(_, addr)| addr)
+    }
+
+    fn infer_switch_selector(&self, blk: &IrBlock) -> String {
+        // Heuristic: prefer an ABI parameter register (or non-temp register) read in the jump-table
+        // address computation, falling back to `BranchInd`'s operand.
+        let empty = FxHashMap::default();
+        for op in blk.ops.iter().rev() {
+            if matches!(op.opcode, PcodeOpcode::IntMult | PcodeOpcode::IntLeft) {
+                if let Some(first) = op.inputs.first() {
+                    if first.is_register() {
+                        return self.format_vn(first, &empty);
+                    }
+                }
+            }
+        }
+        for op in blk.ops.iter().rev() {
+            if op.opcode == PcodeOpcode::BranchInd {
+                if let Some(v) = op.inputs.first() {
+                    return self.format_vn(v, &empty);
+                }
+            }
+        }
+        "selector".into()
     }
 
     fn bfs_distances(&self, start: Addr, stop_at: Option<Addr>) -> FxHashMap<Addr, usize> {
@@ -488,11 +635,16 @@ impl<'a> CEmitter<'a> {
                         .collect();
                     let call_expr = format!("{callee}({})", args.join(", "));
                     if let Some(ref out) = op.output {
-                        let lhs = self.format_lhs(out);
-                        if is_return_var(out) {
-                            pending_ret_assign = Some((Some(op.addr), lhs, call_expr));
+                        let is_used = self.used_ssa_defs.contains(&ssa_use_key(out));
+                        if !is_used {
+                            stmts.push((Some(op.addr), format!("{call_expr};")));
                         } else {
-                            stmts.push((Some(op.addr), format!("{lhs} = {call_expr};")));
+                            let lhs = self.format_lhs(out);
+                            if is_return_var(out) {
+                                pending_ret_assign = Some((Some(op.addr), lhs, call_expr));
+                            } else {
+                                stmts.push((Some(op.addr), format!("{lhs} = {call_expr};")));
+                            }
                         }
                     } else {
                         stmts.push((Some(op.addr), format!("{call_expr};")));
@@ -536,11 +688,9 @@ impl<'a> CEmitter<'a> {
                 .clone()
                 .unwrap_or_else(|| format!("var_{:x}", vn.offset.unsigned_abs())),
             AddrSpace::Register => {
-                let r = vn.name.as_deref().unwrap_or("reg");
-                self.param_names
-                    .get(r)
-                    .cloned()
-                    .unwrap_or_else(|| r.to_string())
+                // Assignments always produce SSA version >= 1, so keep the physical register name
+                // rather than clobbering `arg1`/`arg2` parameter names!
+                vn.name.as_deref().unwrap_or("reg").to_string()
             }
             AddrSpace::Unique => format!("t{}", vn.offset),
             _ => vn.to_string(),
@@ -556,11 +706,13 @@ impl<'a> CEmitter<'a> {
             AddrSpace::Const => self.format_const(vn.offset),
             AddrSpace::Register => {
                 let r = vn.name.as_deref().unwrap_or("reg");
-                if let Some(param) = self.param_names.get(r) {
-                    param.clone()
-                } else {
-                    r.to_string()
+                // Only live-in SSA version 0 of an ABI argument register refers to `arg1..N`.
+                if matches!(vn.ssa_ver, None | Some(0)) {
+                    if let Some(param) = self.param_names.get(r) {
+                        return param.clone();
+                    }
                 }
+                r.to_string()
             }
             AddrSpace::Stack => vn
                 .name
@@ -897,5 +1049,55 @@ mod tests {
             dec.code
         );
         assert!(dec.code.contains("return 7;"), "code:\n{}", dec.code);
+    }
+
+    #[test]
+    fn decompiles_x86_64_pic_jump_table_to_switch_statement() {
+        // 0x1000: cmp edi, 2                        (83 ff 02)
+        // 0x1003: ja  0x1040                        (77 3b)
+        // 0x1005: lea rdx, [rip + 0x54]             (48 8d 15 54 00 00 00) -> 0x1060
+        // 0x100c: movsxd rax, dword ptr [rdx+rdi*4] (48 63 04 ba)
+        // 0x1010: add rax, rdx                      (48 01 d0)
+        // 0x1013: jmp rax                           (ff e0)
+        // 0x1020: mov eax, 10; ret
+        // 0x1030: mov eax, 20; ret
+        // 0x1040: xor eax, eax; ret
+        let mut blob = vec![0x90u8; 0x80];
+        let entry_code: &[u8] = &[
+            0x83, 0xff, 0x02,
+            0x77, 0x3b,
+            0x48, 0x8d, 0x15, 0x54, 0x00, 0x00, 0x00,
+            0x48, 0x63, 0x04, 0xba,
+            0x48, 0x01, 0xd0,
+            0xff, 0xe0,
+        ];
+        blob[0x00..entry_code.len()].copy_from_slice(entry_code);
+        blob[0x20..0x26].copy_from_slice(&[0xb8, 0x0a, 0x00, 0x00, 0x00, 0xc3]);
+        blob[0x30..0x36].copy_from_slice(&[0xb8, 0x14, 0x00, 0x00, 0x00, 0xc3]);
+        blob[0x40..0x43].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+
+        let offsets: [i32; 3] = [-0x40, -0x30, -0x20];
+        for (i, off) in offsets.iter().enumerate() {
+            blob[0x60 + i * 4..0x64 + i * 4].copy_from_slice(&off.to_le_bytes());
+        }
+
+        let mut proj = Project::from_bytes(
+            blob,
+            &LoadOptions {
+                arch_hint: Some(Arch::X86_64),
+                base_addr: 0x1000,
+                force_raw: true,
+            },
+        )
+        .unwrap();
+        proj.analyze(&AnalysisOptions::default()).unwrap();
+        let func = proj.analysis.as_ref().unwrap().function_at(0x1000).unwrap();
+
+        let dec = decompile_function(&proj, func);
+        assert!(dec.code.contains("switch (arg1)"), "code:\n{}", dec.code);
+        assert!(dec.code.contains("case 0:"), "code:\n{}", dec.code);
+        assert!(dec.code.contains("case 1:"), "code:\n{}", dec.code);
+        assert!(dec.code.contains("return 10;"), "code:\n{}", dec.code);
+        assert!(dec.code.contains("return 20;"), "code:\n{}", dec.code);
     }
 }
