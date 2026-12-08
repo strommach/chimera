@@ -98,6 +98,51 @@ export interface PluginRunOutput {
   total_disasm_lines: number;
 }
 
+export type EdgeKind =
+  | 'fallthrough'
+  | 'conditional_true'
+  | 'conditional_false'
+  | 'unconditional';
+
+export interface CfgInsnLine {
+  addr: number;
+  mnemonic: string;
+  operands: string;
+  flow_kind: number;
+  target_addr: number;
+  comment: string;
+}
+
+export interface CfgLayoutNode {
+  block_start: number;
+  block_end: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  layer: number;
+  is_entry: boolean;
+  lines: CfgInsnLine[];
+}
+
+export interface CfgLayoutEdge {
+  from: number;
+  to: number;
+  kind: EdgeKind;
+  is_back_edge: boolean;
+  points: [number, number][];
+}
+
+export interface CfgLayout {
+  func_entry: number;
+  func_name: string;
+  func_color: string | null;
+  width: number;
+  height: number;
+  nodes: CfgLayoutNode[];
+  edges: CfgLayoutEdge[];
+}
+
 export const enum RowKind {
   Blank = 0,
   FuncHeader = 1,
@@ -218,6 +263,10 @@ export async function redoAnnotation(): Promise<MutationStatus> {
 
 export async function runLuaScript(path: string): Promise<PluginRunOutput> {
   return invoke<PluginRunOutput>('run_lua_script', { path });
+}
+
+export async function getFunctionCfg(addr: number): Promise<CfgLayout | null> {
+  return invoke<CfgLayout | null>('get_function_cfg', { addr });
 }
 
 /**

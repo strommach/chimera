@@ -1,5 +1,6 @@
 <script lang="ts">
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+  import CfgView from './components/CfgView.svelte';
   import DisasmView from './components/DisasmView.svelte';
   import HexView from './components/HexView.svelte';
   import InspectorPanel from './components/InspectorPanel.svelte';
@@ -27,7 +28,7 @@
   let errorMsg = $state<string | null>(null);
   let statusMsg = $state('Open an ELF, Mach-O, PE, or .chimera project to begin.');
 
-  let activeView = $state<'disasm' | 'hex'>('disasm');
+  let activeView = $state<'disasm' | 'hex' | 'cfg'>('disasm');
   let selectedAddr = $state(0);
   let targetLine = $state<number | null>(null);
   let refreshTick = $state(0);
@@ -184,7 +185,9 @@
     selectedAddr = addr;
     const line = await lineForAddress(addr);
     if (line !== null) {
-      activeView = 'disasm';
+      if (activeView === 'hex') {
+        activeView = 'disasm';
+      }
       // Force effect trigger even if jumping back to same line index.
       targetLine = null;
       queueMicrotask(() => {
@@ -319,6 +322,11 @@
       activeView = 'disasm';
     } else if (e.key === '2') {
       activeView = 'hex';
+    } else if (e.key === '3') {
+      activeView = 'cfg';
+    } else if (e.key === ' ') {
+      e.preventDefault();
+      activeView = activeView === 'cfg' ? 'disasm' : 'cfg';
     }
   }
 </script>
@@ -374,6 +382,14 @@
       >
         Hex (2)
       </button>
+      <button
+        class:active={activeView === 'cfg'}
+        onclick={() => (activeView = 'cfg')}
+        disabled={!summary}
+        title="Toggle Graph View (3 or Space)"
+      >
+        Graph (3)
+      </button>
     </div>
   </header>
 
@@ -420,6 +436,13 @@
             totalLines={summary.total_disasm_lines}
             {selectedAddr}
             {targetLine}
+            {refreshTick}
+            onSelectAddr={(addr) => void selectAddr(addr)}
+            onNavigateAddr={(addr) => void navigateTo(addr, true)}
+          />
+        {:else if activeView === 'cfg'}
+          <CfgView
+            {selectedAddr}
             {refreshTick}
             onSelectAddr={(addr) => void selectAddr(addr)}
             onNavigateAddr={(addr) => void navigateTo(addr, true)}
