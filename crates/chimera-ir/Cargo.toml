@@ -1,0 +1,14 @@
+[package]
+name = "chimera-ir"
+description = "P-Code intermediate representation lifter, SSA optimizer, and C-like decompiler for Chimera"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chimera-core.workspace = true
+iced-x86.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true

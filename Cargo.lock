@@ -433,6 +433,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera-ir"
+version = "0.1.0"
+dependencies = [
+ "chimera-core",
+ "iced-x86",
+ "rustc-hash",
+ "serde",
+]
+
+[[package]]
 name = "chimera-lua"
 version = "0.1.0"
 dependencies = [
