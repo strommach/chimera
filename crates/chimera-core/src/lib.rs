@@ -2,6 +2,7 @@
 //! CFG builder, cross-reference engine, and string extractor.
 
 pub mod analysis;
+pub mod annotations;
 pub mod disasm;
 pub mod error;
 pub mod export;
@@ -14,6 +15,7 @@ pub use analysis::{
     analyze_image, AnalysisOptions, AnalysisResult, BasicBlock, CfgEdge, EdgeKind, Function,
     Project, Xref, XrefKind,
 };
+pub use annotations::{Annotations, ProjectEvent, ProjectMutation, UndoEntry, UndoStack};
 pub use disasm::{create_disassembler, Disassembler, FlowKind, Instruction, PcRelHint};
 pub use error::{ChimeraError, Result};
 pub use export::{export_analysis_json, export_function_dot, AnalysisReport};
