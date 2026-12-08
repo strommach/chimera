@@ -3,9 +3,11 @@ pub mod x86;
 
 use std::collections::BTreeMap;
 
-use chimera_core::{Arch, Function, Instruction};
+use chimera_core::{Arch, BinaryFormat, Function, Instruction};
 
-use crate::pcode::{AddrSpace, IrBlock, IrFunction, LocalVar, PcodeOp, PcodeOpcode, Varnode};
+use crate::pcode::{
+    AddrSpace, CallingConvention, IrBlock, IrFunction, LocalVar, PcodeOp, PcodeOpcode, Varnode,
+};
 
 /// Tracks the most recent flag-producing comparison inside a basic block so conditional
 /// branches (`jcc`, `b.cond`, `csel`) lift directly to high-level boolean expressions.
@@ -36,8 +38,22 @@ pub fn create_lifter(arch: Arch) -> Box<dyn Lifter> {
     }
 }
 
-/// Lifts an entire [`Function`] CFG into a P-Code [`IrFunction`].
+/// Lifts an entire [`Function`] CFG into a P-Code [`IrFunction`] using the default calling
+/// convention for `arch`.
 pub fn lift_function(func: &Function, arch: Arch) -> IrFunction {
+    lift_function_with_cc(
+        func,
+        arch,
+        CallingConvention::for_binary(BinaryFormat::Raw, arch),
+    )
+}
+
+/// Lifts an entire [`Function`] CFG into a P-Code [`IrFunction`] with an explicit calling convention.
+pub fn lift_function_with_cc(
+    func: &Function,
+    arch: Arch,
+    calling_conv: CallingConvention,
+) -> IrFunction {
     let mut lifter = create_lifter(arch);
     let mut blocks = Vec::with_capacity(func.blocks.len());
     let mut local_map: BTreeMap<i64, LocalVar> = BTreeMap::new();
@@ -70,6 +86,7 @@ pub fn lift_function(func: &Function, arch: Arch) -> IrFunction {
         entry: func.entry,
         name: func.name.clone(),
         arch,
+        calling_conv,
         blocks,
         params: Vec::new(),
         locals: local_map.into_values().collect(),

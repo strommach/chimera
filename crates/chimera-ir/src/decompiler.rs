@@ -4,8 +4,10 @@ use chimera_core::{Addr, EdgeKind, Function, Project};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::lifter::lift_function;
-use crate::pcode::{AddrSpace, IrBlock, IrFunction, PcodeOp, PcodeOpcode, Varnode};
+use crate::lifter::lift_function_with_cc;
+use crate::pcode::{
+    AddrSpace, CallingConvention, IrBlock, IrFunction, PcodeOp, PcodeOpcode, Varnode,
+};
 use crate::ssa::optimize_ir;
 
 /// A single line of decompiled C-like pseudocode linked back to its originating machine address.
@@ -32,7 +34,8 @@ pub struct DecompiledFunction {
 /// Runs the full decompilation pipeline (`lift -> optimize/SSA -> structure -> emit C`)
 /// on a recovered [`Function`].
 pub fn decompile_function(project: &Project, func: &Function) -> DecompiledFunction {
-    let mut ir = lift_function(func, project.image.arch);
+    let cc = CallingConvention::for_binary(project.image.format, project.image.arch);
+    let mut ir = lift_function_with_cc(func, project.image.arch, cc);
     optimize_ir(&mut ir);
     let pcode = ir.format_pcode();
 

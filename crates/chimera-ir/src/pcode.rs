@@ -1,7 +1,61 @@
 use std::fmt;
 
-use chimera_core::{Addr, Arch, EdgeKind};
+use chimera_core::{Addr, Arch, BinaryFormat, EdgeKind};
 use serde::{Deserialize, Serialize};
+
+/// Target calling convention controlling argument, return, and caller-saved registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallingConvention {
+    #[default]
+    SysV64,
+    Win64,
+    Aapcs64,
+    Cdecl32,
+}
+
+impl CallingConvention {
+    pub const fn for_binary(format: BinaryFormat, arch: Arch) -> Self {
+        match (format, arch) {
+            (BinaryFormat::Pe, Arch::X86_64) => CallingConvention::Win64,
+            (_, Arch::X86_64) => CallingConvention::SysV64,
+            (_, Arch::AArch64) => CallingConvention::Aapcs64,
+            (_, Arch::X86) => CallingConvention::Cdecl32,
+        }
+    }
+
+    pub const fn arg_regs(self) -> &'static [&'static str] {
+        match self {
+            CallingConvention::SysV64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+            CallingConvention::Win64 => &["rcx", "rdx", "r8", "r9"],
+            CallingConvention::Aapcs64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+            CallingConvention::Cdecl32 => &[],
+        }
+    }
+
+    pub const fn caller_saved(self) -> &'static [&'static str] {
+        match self {
+            CallingConvention::SysV64 => {
+                &["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]
+            }
+            CallingConvention::Win64 => &["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"],
+            CallingConvention::Aapcs64 => &[
+                "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                "x13", "x14", "x15", "x16", "x17",
+            ],
+            CallingConvention::Cdecl32 => &["rax", "rcx", "rdx"],
+        }
+    }
+
+    pub const fn return_reg(self) -> &'static str {
+        match self {
+            CallingConvention::Aapcs64 => "x0",
+            CallingConvention::SysV64 | CallingConvention::Win64 | CallingConvention::Cdecl32 => {
+                "rax"
+            }
+        }
+    }
+}
 
 /// Address space of a P-Code [`Varnode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -291,6 +345,8 @@ pub struct IrFunction {
     pub entry: Addr,
     pub name: String,
     pub arch: Arch,
+    #[serde(default)]
+    pub calling_conv: CallingConvention,
     pub blocks: Vec<IrBlock>,
     pub params: Vec<String>,
     pub locals: Vec<LocalVar>,

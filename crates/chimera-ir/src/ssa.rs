@@ -26,21 +26,10 @@ pub fn abi_arg_regs(arch: Arch) -> &'static [&'static str] {
     }
 }
 
-fn abi_caller_saved(arch: Arch) -> &'static [&'static str] {
-    match arch {
-        Arch::X86_64 => &["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
-        Arch::AArch64 => &[
-            "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
-            "x13", "x14", "x15", "x16", "x17",
-        ],
-        Arch::X86 => &["rax", "rcx", "rdx"],
-    }
-}
-
 /// Attaches live ABI argument registers written prior to each `Call` / `CallInd` so
 /// call sites retain their arguments after dead-code elimination.
 fn attach_call_arguments(ir: &mut IrFunction) {
-    let args = abi_arg_regs(ir.arch);
+    let args = ir.calling_conv.arg_regs();
     if args.is_empty() {
         return;
     }
@@ -79,7 +68,7 @@ fn attach_call_arguments(ir: &mut IrFunction) {
 
 /// Performs intra-block copy propagation, constant propagation, and algebraic simplification.
 fn propagate_and_fold(ir: &mut IrFunction) {
-    let caller_saved = abi_caller_saved(ir.arch);
+    let caller_saved = ir.calling_conv.caller_saved();
 
     for blk in &mut ir.blocks {
         let mut env: FxHashMap<OwnedKey, Varnode> = FxHashMap::default();
@@ -226,7 +215,7 @@ fn simplify_op(op: &mut PcodeOp) {
 
 /// Identifies ABI argument registers read before being written in the entry block (or globally).
 fn recover_parameters(ir: &mut IrFunction) {
-    let args = abi_arg_regs(ir.arch);
+    let args = ir.calling_conv.arg_regs();
     if args.is_empty() {
         return;
     }
@@ -271,10 +260,7 @@ fn recover_parameters(ir: &mut IrFunction) {
 
 /// Eliminates `Nop`s, unused pure computations, and overwritten dead intra-block assignments.
 fn dead_code_elimination(ir: &mut IrFunction) {
-    let ret_name = match ir.arch {
-        Arch::AArch64 => "x0",
-        Arch::X86 | Arch::X86_64 => "rax",
-    };
+    let ret_name = ir.calling_conv.return_reg();
 
     for _iter in 0..8 {
         let mut changed = false;
@@ -447,5 +433,29 @@ mod tests {
                 assert_ne!(out.name.as_deref(), Some("rcx"));
             }
         }
+    }
+
+    #[test]
+    fn recovers_win64_calling_convention_parameters() {
+        use crate::lifter::lift_function_with_cc;
+        use crate::pcode::CallingConvention;
+
+        // Win64: add rcx, rdx (48 01 d1); mov rax, rcx (48 89 c8); ret (c3)
+        let code = vec![0x48, 0x01, 0xd1, 0x48, 0x89, 0xc8, 0xc3];
+        let mut proj = Project::from_bytes(
+            code,
+            &LoadOptions {
+                arch_hint: Some(Arch::X86_64),
+                base_addr: 0x1000,
+                force_raw: true,
+            },
+        )
+        .unwrap();
+        proj.analyze(&AnalysisOptions::default()).unwrap();
+        let func = proj.analysis.as_ref().unwrap().function_at(0x1000).unwrap();
+
+        let mut ir = lift_function_with_cc(func, Arch::X86_64, CallingConvention::Win64);
+        optimize_ir(&mut ir);
+        assert_eq!(ir.params, vec!["rcx", "rdx"]);
     }
 }
