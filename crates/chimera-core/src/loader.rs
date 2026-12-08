@@ -1,0 +1,731 @@
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use goblin::elf;
+use goblin::mach;
+use goblin::mach::constants::cputype;
+use goblin::mach::load_command::CommandVariant;
+use goblin::pe;
+use goblin::Object;
+use memmap2::Mmap;
+
+use crate::error::{ChimeraError, Result};
+use crate::memory::{AddressSpace, BinaryBacking, BinaryImage};
+use crate::types::{
+    Addr, Arch, BinaryFormat, Endianness, Permissions, Section, Segment, Symbol, SymbolKind,
+};
+
+/// Options controlling how a binary file or buffer is loaded.
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// Preferred architecture (selects a slice in Fat Mach-O or sets the arch for raw blobs).
+    pub arch_hint: Option<Arch>,
+    /// Base virtual address for raw binary blobs.
+    pub base_addr: Addr,
+    /// Skip container parsing and treat the input as a raw flat binary blob.
+    pub force_raw: bool,
+}
+
+/// Zero-copy loads a binary from disk using `memmap2`.
+pub fn load_file(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<BinaryImage> {
+    let path = path.as_ref();
+    let file = File::open(path)?;
+    // SAFETY: The file is opened read-only and treated as an immutable byte backing.
+    // Callers are expected not to concurrently truncate the underlying binary file.
+    let mmap = unsafe { Mmap::map(&file)? };
+    let backing = Arc::new(BinaryBacking::Mmap(mmap));
+    parse_backing(backing, Some(path.to_path_buf()), opts)
+}
+
+/// Loads a binary from an owned byte buffer.
+pub fn load_bytes(
+    bytes: Vec<u8>,
+    path: Option<PathBuf>,
+    opts: &LoadOptions,
+) -> Result<BinaryImage> {
+    let backing = Arc::new(BinaryBacking::Owned(bytes));
+    parse_backing(backing, path, opts)
+}
+
+fn parse_backing(
+    backing: Arc<BinaryBacking>,
+    path: Option<PathBuf>,
+    opts: &LoadOptions,
+) -> Result<BinaryImage> {
+    let bytes = backing.as_bytes();
+    if opts.force_raw {
+        return load_raw(backing, path, opts);
+    }
+
+    match Object::parse(bytes).map_err(|e| ChimeraError::Parse(e.to_string()))? {
+        Object::Elf(elf_obj) => load_elf(&elf_obj, Arc::clone(&backing), path),
+        Object::Mach(mach_obj) => load_mach(mach_obj, Arc::clone(&backing), path, opts),
+        Object::PE(pe_obj) => load_pe(&pe_obj, Arc::clone(&backing), path),
+        Object::Archive(_) => Err(ChimeraError::UnsupportedFormat(
+            "static archives (.a) are not yet supported".into(),
+        )),
+        Object::Unknown(magic) => Err(ChimeraError::UnsupportedFormat(format!(
+            "unrecognized binary magic 0x{magic:016x} (pass --raw to load as a flat binary)"
+        ))),
+        _ => Err(ChimeraError::UnsupportedFormat(
+            "unsupported container format".into(),
+        )),
+    }
+}
+
+fn load_raw(
+    backing: Arc<BinaryBacking>,
+    path: Option<PathBuf>,
+    opts: &LoadOptions,
+) -> Result<BinaryImage> {
+    let arch = opts.arch_hint.unwrap_or(Arch::X86_64);
+    let endianness = arch.default_endianness();
+    let len = backing.as_bytes().len() as u64;
+    let base = opts.base_addr;
+
+    let seg = Segment {
+        name: "RAW".into(),
+        va_start: base,
+        va_size: len,
+        file_offset: 0,
+        file_size: len,
+        permissions: Permissions::RWX,
+    };
+    let sec = Section {
+        name: ".raw".into(),
+        segment_name: Some("RAW".into()),
+        va_start: base,
+        size: len,
+        file_offset: 0,
+        permissions: Permissions::RWX,
+        is_code: true,
+    };
+
+    let address_space = AddressSpace::new(
+        backing,
+        0,
+        len as usize,
+        endianness,
+        vec![seg],
+        vec![sec],
+    )?;
+
+    Ok(BinaryImage::new(
+        path,
+        BinaryFormat::Raw,
+        arch,
+        endianness,
+        (len > 0).then_some(base),
+        base,
+        address_space,
+        Vec::new(),
+        Vec::new(),
+    ))
+}
+
+fn load_elf(
+    elf_obj: &elf::Elf<'_>,
+    backing: Arc<BinaryBacking>,
+    path: Option<PathBuf>,
+) -> Result<BinaryImage> {
+    let arch = match elf_obj.header.e_machine {
+        elf::header::EM_X86_64 => Arch::X86_64,
+        elf::header::EM_386 => Arch::X86,
+        elf::header::EM_AARCH64 => Arch::AArch64,
+        other => {
+            return Err(ChimeraError::UnsupportedArch(format!(
+                "ELF e_machine={other}"
+            )));
+        }
+    };
+
+    let endianness = if elf_obj.little_endian {
+        Endianness::Little
+    } else {
+        Endianness::Big
+    };
+
+    let mut segments = Vec::new();
+    let mut image_base = u64::MAX;
+    for (i, ph) in elf_obj.program_headers.iter().enumerate() {
+        if ph.p_type != elf::program_header::PT_LOAD || ph.p_memsz == 0 {
+            continue;
+        }
+        image_base = image_base.min(ph.p_vaddr);
+        segments.push(Segment {
+            name: format!("LOAD{i}"),
+            va_start: ph.p_vaddr,
+            va_size: ph.p_memsz,
+            file_offset: ph.p_offset,
+            file_size: ph.p_filesz,
+            permissions: Permissions {
+                read: ph.p_flags & elf::program_header::PF_R != 0,
+                write: ph.p_flags & elf::program_header::PF_W != 0,
+                execute: ph.p_flags & elf::program_header::PF_X != 0,
+            },
+        });
+    }
+    if image_base == u64::MAX {
+        image_base = 0;
+    }
+
+    let mut sections = Vec::new();
+    for sh in &elf_obj.section_headers {
+        if sh.sh_addr == 0 || sh.sh_size == 0 {
+            continue;
+        }
+        let name = elf_obj
+            .shdr_strtab
+            .get_at(sh.sh_name)
+            .unwrap_or("")
+            .to_string();
+        let exec = sh.sh_flags & (elf::section_header::SHF_EXECINSTR as u64) != 0;
+        let write = sh.sh_flags & (elf::section_header::SHF_WRITE as u64) != 0;
+        let alloc = sh.sh_flags & (elf::section_header::SHF_ALLOC as u64) != 0;
+        sections.push(Section {
+            name,
+            segment_name: None,
+            va_start: sh.sh_addr,
+            size: sh.sh_size,
+            file_offset: sh.sh_offset,
+            permissions: Permissions {
+                read: alloc,
+                write,
+                execute: exec,
+            },
+            is_code: exec,
+        });
+    }
+
+    let mut symbols = Vec::new();
+    let mut function_starts = Vec::new();
+    let mut collect_syms = |syms: &elf::Symtab, strtab: &goblin::strtab::Strtab<'_>| {
+        for sym in syms.iter() {
+            let Some(name) = strtab.get_at(sym.st_name) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let st_type = sym.st_type();
+            let is_undef = sym.st_shndx == elf::section_header::SHN_UNDEF as usize;
+            let kind = if is_undef {
+                SymbolKind::Import
+            } else {
+                match st_type {
+                    elf::sym::STT_FUNC => SymbolKind::Function,
+                    elf::sym::STT_OBJECT => SymbolKind::Data,
+                    _ => SymbolKind::Unknown,
+                }
+            };
+            if kind == SymbolKind::Function && sym.st_value != 0 {
+                function_starts.push(sym.st_value);
+            }
+            symbols.push(Symbol {
+                name: name.to_string(),
+                addr: sym.st_value,
+                size: (sym.st_size > 0).then_some(sym.st_size),
+                kind,
+                is_external: is_undef,
+            });
+        }
+    };
+    collect_syms(&elf_obj.syms, &elf_obj.strtab);
+    collect_syms(&elf_obj.dynsyms, &elf_obj.dynstrtab);
+
+    let len = backing.as_bytes().len();
+    let address_space = AddressSpace::new(backing, 0, len, endianness, segments, sections)?;
+    let entry_point = (elf_obj.entry != 0).then_some(elf_obj.entry);
+
+    Ok(BinaryImage::new(
+        path,
+        BinaryFormat::Elf,
+        arch,
+        endianness,
+        entry_point,
+        image_base,
+        address_space,
+        symbols,
+        function_starts,
+    ))
+}
+
+fn load_mach(
+    mach_obj: mach::Mach<'_>,
+    backing: Arc<BinaryBacking>,
+    path: Option<PathBuf>,
+    opts: &LoadOptions,
+) -> Result<BinaryImage> {
+    match mach_obj {
+        mach::Mach::Binary(macho) => {
+            let len = backing.as_bytes().len();
+            load_macho_single(&macho, backing, 0, len, path)
+        }
+        mach::Mach::Fat(multi) => {
+            let preferred = opts.arch_hint.unwrap_or_else(host_arch);
+            let arches = multi
+                .arches()
+                .map_err(|e| ChimeraError::Parse(e.to_string()))?;
+
+            let mut chosen_idx = None;
+            for (idx, fat_arch) in arches.iter().enumerate() {
+                if let Some(a) = mach_cputype_to_arch(fat_arch.cputype()) {
+                    if a == preferred {
+                        chosen_idx = Some(idx);
+                        break;
+                    }
+                    if chosen_idx.is_none() {
+                        chosen_idx = Some(idx);
+                    }
+                }
+            }
+
+            let idx = chosen_idx.ok_or_else(|| {
+                ChimeraError::UnsupportedArch("no supported architecture slice in Fat Mach-O".into())
+            })?;
+            let fat_arch = arches[idx];
+            let slice_offset = fat_arch.offset as usize;
+            let slice_len = fat_arch.size as usize;
+            let macho = match multi
+                .get(idx)
+                .map_err(|e| ChimeraError::Parse(e.to_string()))?
+            {
+                mach::SingleArch::MachO(m) => m,
+                mach::SingleArch::Archive(_) => {
+                    return Err(ChimeraError::UnsupportedFormat(
+                        "Fat Mach-O contains static archive slice".into(),
+                    ));
+                }
+            };
+
+            load_macho_single(&macho, backing, slice_offset, slice_len, path)
+        }
+    }
+}
+
+fn load_macho_single(
+    macho: &mach::MachO<'_>,
+    backing: Arc<BinaryBacking>,
+    slice_offset: usize,
+    slice_len: usize,
+    path: Option<PathBuf>,
+) -> Result<BinaryImage> {
+    let arch = mach_cputype_to_arch(macho.header.cputype()).ok_or_else(|| {
+        ChimeraError::UnsupportedArch(format!("Mach-O cputype=0x{:x}", macho.header.cputype()))
+    })?;
+    let endianness = if macho.little_endian {
+        Endianness::Little
+    } else {
+        Endianness::Big
+    };
+
+    let mut segments = Vec::new();
+    let mut sections = Vec::new();
+    let mut text_vmaddr: Option<Addr> = None;
+
+    const VM_PROT_READ: u32 = 0x1;
+    const VM_PROT_WRITE: u32 = 0x2;
+    const VM_PROT_EXECUTE: u32 = 0x4;
+    const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+    const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+
+    for seg in &macho.segments {
+        let seg_name = seg.name().unwrap_or("").to_string();
+        // Skip __PAGEZERO guard segment (unmapped null-pointer trap).
+        if seg_name == "__PAGEZERO" || (seg.vmsize == 0) || (seg.filesize == 0 && seg.initprot == 0) {
+            continue;
+        }
+
+        if seg_name == "__TEXT" {
+            text_vmaddr = Some(seg.vmaddr);
+        }
+
+        let seg_perms = Permissions {
+            read: seg.initprot & VM_PROT_READ != 0,
+            write: seg.initprot & VM_PROT_WRITE != 0,
+            execute: seg.initprot & VM_PROT_EXECUTE != 0,
+        };
+
+        segments.push(Segment {
+            name: seg_name.clone(),
+            va_start: seg.vmaddr,
+            va_size: seg.vmsize,
+            file_offset: seg.fileoff,
+            file_size: seg.filesize,
+            permissions: seg_perms,
+        });
+
+        if let Ok(sec_iter) = seg.sections() {
+            for (sec, _) in sec_iter {
+                if sec.size == 0 {
+                    continue;
+                }
+                let sec_name = sec.name().unwrap_or("").to_string();
+                let is_code = (sec.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS))
+                    != 0
+                    || sec_name == "__text"
+                    || sec_name == "__stubs";
+                sections.push(Section {
+                    name: sec_name,
+                    segment_name: Some(seg_name.clone()),
+                    va_start: sec.addr,
+                    size: sec.size,
+                    file_offset: sec.offset as u64,
+                    permissions: Permissions {
+                        read: seg_perms.read,
+                        write: seg_perms.write,
+                        execute: seg_perms.execute && is_code,
+                    },
+                    is_code,
+                });
+            }
+        }
+    }
+
+    let image_base = text_vmaddr
+        .or_else(|| segments.iter().map(|s| s.va_start).min())
+        .unwrap_or(0);
+
+    // Resolve entry point: goblin sets `macho.entry` from LC_MAIN (already vmaddr + entryoff
+    // in recent goblin versions, or raw offset if < image_base). Normalize safely.
+    let entry_point = if macho.entry != 0 {
+        if macho.entry < image_base && text_vmaddr.is_some() {
+            Some(image_base.saturating_add(macho.entry))
+        } else {
+            Some(macho.entry)
+        }
+    } else {
+        None
+    };
+
+    let mut symbols = Vec::new();
+    let mut function_starts = Vec::new();
+
+    // Parse LC_FUNCTION_STARTS (ULEB128 delta-encoded offsets from __TEXT vmaddr).
+    let raw_slice = &backing.as_bytes()[slice_offset..slice_offset + slice_len];
+    if let Some(base) = text_vmaddr {
+        for lc in &macho.load_commands {
+            if let CommandVariant::FunctionStarts(fs) = lc.command {
+                let start = fs.dataoff as usize;
+                let end = start.saturating_add(fs.datasize as usize);
+                if end <= raw_slice.len() {
+                    let mut cursor = &raw_slice[start..end];
+                    let mut addr = base;
+                    while let Some((delta, rest)) = read_uleb128(cursor) {
+                        cursor = rest;
+                        if delta == 0 {
+                            break;
+                        }
+                        addr = addr.saturating_add(delta);
+                        function_starts.push(addr);
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect local/external symbols from nlist table.
+    for sym_res in macho.symbols() {
+        let Ok((name, nlist)) = sym_res else {
+            continue;
+        };
+        if name.is_empty() || nlist.is_stab() {
+            continue;
+        }
+        let is_undef = nlist.is_undefined();
+        let addr = nlist.n_value;
+        let kind = if is_undef {
+            SymbolKind::Import
+        } else {
+            // Check if address falls inside a code section.
+            let in_code = sections
+                .iter()
+                .any(|s| s.is_code && s.contains_va(addr));
+            if in_code {
+                SymbolKind::Function
+            } else {
+                SymbolKind::Data
+            }
+        };
+        if kind == SymbolKind::Function && addr != 0 {
+            function_starts.push(addr);
+        }
+        symbols.push(Symbol {
+            name: name.to_string(),
+            addr,
+            size: None,
+            kind,
+            is_external: is_undef,
+        });
+    }
+
+    // Collect dyld exports if available.
+    if let Ok(exports) = macho.exports() {
+        for exp in exports {
+            if exp.name.is_empty() {
+                continue;
+            }
+            let addr = image_base.saturating_add(exp.offset);
+            let in_code = sections.iter().any(|s| s.is_code && s.contains_va(addr));
+            if in_code {
+                function_starts.push(addr);
+            }
+            if !symbols.iter().any(|s| s.addr == addr && s.name == exp.name) {
+                symbols.push(Symbol {
+                    name: exp.name,
+                    addr,
+                    size: None,
+                    kind: if in_code {
+                        SymbolKind::Function
+                    } else {
+                        SymbolKind::Export
+                    },
+                    is_external: false,
+                });
+            }
+        }
+    }
+
+    // Collect imports.
+    if let Ok(imports) = macho.imports() {
+        for imp in imports {
+            if imp.name.is_empty() {
+                continue;
+            }
+            symbols.push(Symbol {
+                name: imp.name.to_string(),
+                addr: imp.address,
+                size: None,
+                kind: SymbolKind::Import,
+                is_external: true,
+            });
+        }
+    }
+
+    let address_space =
+        AddressSpace::new(backing, slice_offset, slice_len, endianness, segments, sections)?;
+
+    Ok(BinaryImage::new(
+        path,
+        BinaryFormat::MachO,
+        arch,
+        endianness,
+        entry_point,
+        image_base,
+        address_space,
+        symbols,
+        function_starts,
+    ))
+}
+
+fn load_pe(
+    pe_obj: &pe::PE<'_>,
+    backing: Arc<BinaryBacking>,
+    path: Option<PathBuf>,
+) -> Result<BinaryImage> {
+    let arch = match pe_obj.header.coff_header.machine {
+        pe::header::COFF_MACHINE_X86_64 => Arch::X86_64,
+        pe::header::COFF_MACHINE_X86 => Arch::X86,
+        pe::header::COFF_MACHINE_ARM64 => Arch::AArch64,
+        other => {
+            return Err(ChimeraError::UnsupportedArch(format!(
+                "PE COFF machine=0x{other:x}"
+            )));
+        }
+    };
+
+    let endianness = Endianness::Little;
+    let image_base = pe_obj.image_base as u64;
+
+    const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+    const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+    let mut segments = Vec::new();
+    let mut sections = Vec::new();
+
+    for sec in &pe_obj.sections {
+        let name = sec.name().unwrap_or("").to_string();
+        let va_start = image_base.saturating_add(sec.virtual_address as u64);
+        let va_size = (sec.virtual_size.max(sec.size_of_raw_data)) as u64;
+        if va_size == 0 {
+            continue;
+        }
+        let perms = Permissions {
+            read: sec.characteristics & IMAGE_SCN_MEM_READ != 0,
+            write: sec.characteristics & IMAGE_SCN_MEM_WRITE != 0,
+            execute: sec.characteristics & IMAGE_SCN_MEM_EXECUTE != 0,
+        };
+        let is_code = perms.execute || (sec.characteristics & IMAGE_SCN_CNT_CODE != 0);
+
+        segments.push(Segment {
+            name: name.clone(),
+            va_start,
+            va_size,
+            file_offset: sec.pointer_to_raw_data as u64,
+            file_size: sec.size_of_raw_data as u64,
+            permissions: perms,
+        });
+        sections.push(Section {
+            name,
+            segment_name: None,
+            va_start,
+            size: va_size,
+            file_offset: sec.pointer_to_raw_data as u64,
+            permissions: perms,
+            is_code,
+        });
+    }
+
+    let mut symbols = Vec::new();
+    let mut function_starts = Vec::new();
+
+    for exp in &pe_obj.exports {
+        let addr = image_base.saturating_add(exp.rva as u64);
+        let name = exp
+            .name
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("export_{addr:x}"));
+        let in_code = sections.iter().any(|s| s.is_code && s.contains_va(addr));
+        if in_code {
+            function_starts.push(addr);
+        }
+        symbols.push(Symbol {
+            name,
+            addr,
+            size: None,
+            kind: if in_code {
+                SymbolKind::Function
+            } else {
+                SymbolKind::Export
+            },
+            is_external: false,
+        });
+    }
+
+    for imp in &pe_obj.imports {
+        let addr = image_base.saturating_add(imp.rva as u64);
+        symbols.push(Symbol {
+            name: format!("{}!{}", imp.dll, imp.name),
+            addr,
+            size: None,
+            kind: SymbolKind::Import,
+            is_external: true,
+        });
+    }
+
+    let entry_point = (pe_obj.entry != 0).then_some(image_base.saturating_add(pe_obj.entry as u64));
+    let len = backing.as_bytes().len();
+    let address_space = AddressSpace::new(backing, 0, len, endianness, segments, sections)?;
+
+    Ok(BinaryImage::new(
+        path,
+        BinaryFormat::Pe,
+        arch,
+        endianness,
+        entry_point,
+        image_base,
+        address_space,
+        symbols,
+        function_starts,
+    ))
+}
+
+fn mach_cputype_to_arch(ct: cputype::CpuType) -> Option<Arch> {
+    match ct {
+        cputype::CPU_TYPE_X86_64 => Some(Arch::X86_64),
+        cputype::CPU_TYPE_X86 => Some(Arch::X86),
+        cputype::CPU_TYPE_ARM64 => Some(Arch::AArch64),
+        _ => None,
+    }
+}
+
+fn host_arch() -> Arch {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Arch::AArch64
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        Arch::X86_64
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        Arch::X86_64
+    }
+}
+
+fn read_uleb128(data: &[u8]) -> Option<(u64, &[u8])> {
+    let mut result: u64 = 0;
+    let mut shift: u32 = 0;
+    for (idx, &byte) in data.iter().enumerate() {
+        let low = (byte & 0x7f) as u64;
+        if shift >= 64 {
+            return None;
+        }
+        result |= low << shift;
+        if byte & 0x80 == 0 {
+            return Some((result, &data[idx + 1..]));
+        }
+        shift += 7;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_blob_loading() {
+        let bytes = vec![0x90, 0x90, 0xc3];
+        let opts = LoadOptions {
+            arch_hint: Some(Arch::X86_64),
+            base_addr: 0x1000,
+            force_raw: true,
+        };
+        let img = load_bytes(bytes, None, &opts).unwrap();
+        assert_eq!(img.format, BinaryFormat::Raw);
+        assert_eq!(img.arch, Arch::X86_64);
+        assert_eq!(img.entry_point, Some(0x1000));
+        assert_eq!(img.address_space.slice_at(0x1000, 3), Some(&[0x90, 0x90, 0xc3][..]));
+    }
+
+    #[test]
+    fn uleb128_decoding() {
+        let data = [0xe5, 0x8e, 0x26, 0x00];
+        let (val, rest) = read_uleb128(&data).unwrap();
+        assert_eq!(val, 624_485);
+        assert_eq!(rest, &[0x00]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn load_macos_universal_binary_both_arches() {
+        let path = Path::new("/bin/ls");
+        if !path.exists() {
+            return;
+        }
+        for arch in [Arch::AArch64, Arch::X86_64] {
+            let opts = LoadOptions {
+                arch_hint: Some(arch),
+                ..Default::default()
+            };
+            let img = load_file(path, &opts).unwrap();
+            assert_eq!(img.format, BinaryFormat::MachO);
+            assert_eq!(img.arch, arch);
+            let entry = img.entry_point.expect("Mach-O entry point should exist");
+            assert!(
+                img.address_space.is_executable(entry),
+                "entry 0x{entry:x} should be executable for {arch}"
+            );
+            assert!(
+                !img.function_starts.is_empty(),
+                "expected LC_FUNCTION_STARTS for {arch}"
+            );
+            assert!(img.address_space.slice_at(entry, 16).is_some());
+        }
+    }
+}
