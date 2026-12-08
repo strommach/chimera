@@ -1,16 +1,25 @@
 //! `chimera-core` — Zero-copy binary loader, multi-architecture disassembler,
 //! CFG builder, cross-reference engine, and string extractor.
 
+pub mod analysis;
 pub mod disasm;
 pub mod error;
+pub mod export;
 pub mod loader;
 pub mod memory;
+pub mod strings;
 pub mod types;
 
+pub use analysis::{
+    analyze_image, AnalysisOptions, AnalysisResult, BasicBlock, CfgEdge, EdgeKind, Function,
+    Project, Xref, XrefKind,
+};
 pub use disasm::{create_disassembler, Disassembler, FlowKind, Instruction, PcRelHint};
 pub use error::{ChimeraError, Result};
+pub use export::{export_analysis_json, export_function_dot, AnalysisReport};
 pub use loader::{load_bytes, load_file, LoadOptions};
 pub use memory::{AddressSpace, BinaryBacking, BinaryImage};
+pub use strings::{extract_strings, ExtractedString, StringEncoding, StringOptions};
 pub use types::{
     Addr, Arch, BinaryFormat, Endianness, Permissions, Section, Segment, Symbol, SymbolKind,
 };
