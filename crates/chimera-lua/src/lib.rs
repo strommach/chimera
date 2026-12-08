@@ -1,6 +1,14 @@
-//! `chimera-lua` — Embedded sandboxed Luau plugin host for Chimera.
+//! `chimera-lua` — Embedded sandboxed Luau plugin host and scripting API for Chimera.
+
+pub mod bindings;
+pub mod host;
 
 use thiserror::Error;
+
+pub use bindings::{
+    LuaBasicBlock, LuaFunction, LuaInstruction, LuaProject, LuaString, LuaXref, SharedProject,
+};
+pub use host::{PluginHost, PluginRunReport, SandboxConfig};
 
 /// Errors raised while initializing or executing Luau plugins.
 #[derive(Debug, Error)]
