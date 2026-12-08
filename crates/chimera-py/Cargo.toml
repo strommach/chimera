@@ -15,6 +15,9 @@ crate-type = ["cdylib", "rlib"]
 default = []
 extension-module = ["pyo3/extension-module"]
 
+[build-dependencies]
+pyo3-build-config = "0.23"
+
 [dependencies]
 chimera-core.workspace = true
 chimera-ir.workspace = true
