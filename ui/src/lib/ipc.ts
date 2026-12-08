@@ -143,6 +143,22 @@ export interface CfgLayout {
   edges: CfgLayoutEdge[];
 }
 
+export interface DecompiledLine {
+  line_no: number;
+  addr?: number;
+  indent: number;
+  text: string;
+}
+
+export interface DecompiledFunction {
+  func_entry: number;
+  func_name: string;
+  signature: string;
+  lines: DecompiledLine[];
+  code: string;
+  pcode: string;
+}
+
 export const enum RowKind {
   Blank = 0,
   FuncHeader = 1,
@@ -267,6 +283,10 @@ export async function runLuaScript(path: string): Promise<PluginRunOutput> {
 
 export async function getFunctionCfg(addr: number): Promise<CfgLayout | null> {
   return invoke<CfgLayout | null>('get_function_cfg', { addr });
+}
+
+export async function decompileFunction(addr: number): Promise<DecompiledFunction | null> {
+  return invoke<DecompiledFunction | null>('decompile_function', { addr });
 }
 
 /**

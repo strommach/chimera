@@ -12,6 +12,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 chimera-core.workspace = true
+chimera-ir.workspace = true
 chimera-lua.workspace = true
 serde.workspace = true
 tauri = { version = "2", features = [] }

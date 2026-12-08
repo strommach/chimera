@@ -1,6 +1,7 @@
 <script lang="ts">
   import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
   import CfgView from './components/CfgView.svelte';
+  import DecompilerView from './components/DecompilerView.svelte';
   import DisasmView from './components/DisasmView.svelte';
   import HexView from './components/HexView.svelte';
   import InspectorPanel from './components/InspectorPanel.svelte';
@@ -28,7 +29,7 @@
   let errorMsg = $state<string | null>(null);
   let statusMsg = $state('Open an ELF, Mach-O, PE, or .chimera project to begin.');
 
-  let activeView = $state<'disasm' | 'hex' | 'cfg'>('disasm');
+  let activeView = $state<'disasm' | 'hex' | 'cfg' | 'decomp'>('disasm');
   let selectedAddr = $state(0);
   let targetLine = $state<number | null>(null);
   let refreshTick = $state(0);
@@ -324,6 +325,11 @@
       activeView = 'hex';
     } else if (e.key === '3') {
       activeView = 'cfg';
+    } else if (e.key === '4') {
+      activeView = 'decomp';
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      activeView = activeView === 'decomp' ? 'disasm' : 'decomp';
     } else if (e.key === ' ') {
       e.preventDefault();
       activeView = activeView === 'cfg' ? 'disasm' : 'cfg';
@@ -390,6 +396,14 @@
       >
         Graph (3)
       </button>
+      <button
+        class:active={activeView === 'decomp'}
+        onclick={() => (activeView = 'decomp')}
+        disabled={!summary}
+        title="Toggle Decompiler (4 or Tab)"
+      >
+        Decompiler (4)
+      </button>
     </div>
   </header>
 
@@ -446,6 +460,12 @@
             {refreshTick}
             onSelectAddr={(addr) => void selectAddr(addr)}
             onNavigateAddr={(addr) => void navigateTo(addr, true)}
+          />
+        {:else if activeView === 'decomp'}
+          <DecompilerView
+            {selectedAddr}
+            {refreshTick}
+            onSelectAddr={(addr) => void selectAddr(addr)}
           />
         {:else}
           <HexView

@@ -409,6 +409,7 @@ name = "chimera-cli"
 version = "0.1.0"
 dependencies = [
  "chimera-core",
+ "chimera-ir",
  "chimera-lua",
  "clap",
  "serde_json",
@@ -456,6 +457,7 @@ name = "chimera-ui"
 version = "0.1.0"
 dependencies = [
  "chimera-core",
+ "chimera-ir",
  "chimera-lua",
  "serde",
  "tauri",
