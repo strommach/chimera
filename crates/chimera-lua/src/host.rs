@@ -39,6 +39,7 @@ pub struct PluginHost {
     config: SandboxConfig,
     step_counter: Arc<AtomicU64>,
     logs: Arc<Mutex<Vec<String>>>,
+    on_binary_load: Arc<Mutex<Vec<RegistryKey>>>,
     on_analysis_complete: Arc<Mutex<Vec<RegistryKey>>>,
     loaded_scripts: Vec<String>,
 }
@@ -65,6 +66,7 @@ impl PluginHost {
         }
 
         let logs = Arc::new(Mutex::new(Vec::new()));
+        let on_binary_load = Arc::new(Mutex::new(Vec::<RegistryKey>::new()));
         let on_analysis_complete = Arc::new(Mutex::new(Vec::<RegistryKey>::new()));
 
         let chimera_tbl = lua.create_table()?;
@@ -84,6 +86,18 @@ impl PluginHost {
         {
             let hex_fn = lua.create_function(|_, addr: u64| Ok(format!("0x{addr:x}")))?;
             chimera_tbl.set("hex", hex_fn)?;
+        }
+
+        {
+            let hooks_ref = Arc::clone(&on_binary_load);
+            let register_fn = lua.create_function(move |lua, callback: LuaFn| {
+                let key = lua.create_registry_value(callback)?;
+                if let Ok(mut hooks) = hooks_ref.lock() {
+                    hooks.push(key);
+                }
+                Ok(())
+            })?;
+            chimera_tbl.set("on_binary_load", register_fn)?;
         }
 
         {
@@ -108,6 +122,7 @@ impl PluginHost {
             config,
             step_counter,
             logs,
+            on_binary_load,
             on_analysis_complete,
             loaded_scripts: Vec::new(),
         })
@@ -171,20 +186,28 @@ impl PluginHost {
         Ok(entries)
     }
 
+    /// Runs all registered `chimera.on_binary_load` callbacks against `project`.
+    pub fn run_on_binary_load(&mut self, project: SharedProject) -> Result<PluginRunReport> {
+        self.run_hook_list(Arc::clone(&self.on_binary_load), project)
+    }
+
     /// Runs all registered `chimera.on_analysis_complete` callbacks against `project`.
     pub fn run_on_analysis_complete(&mut self, project: SharedProject) -> Result<PluginRunReport> {
-        let count = self
-            .on_analysis_complete
-            .lock()
-            .map(|h| h.len())
-            .unwrap_or(0);
+        self.run_hook_list(Arc::clone(&self.on_analysis_complete), project)
+    }
+
+    fn run_hook_list(
+        &mut self,
+        hooks_arc: Arc<Mutex<Vec<RegistryKey>>>,
+        project: SharedProject,
+    ) -> Result<PluginRunReport> {
+        let count = hooks_arc.lock().map(|h| h.len()).unwrap_or(0);
 
         let mut executed = 0usize;
         for idx in 0..count {
             self.reset_steps();
             let func: LuaFn = {
-                let hooks = self
-                    .on_analysis_complete
+                let hooks = hooks_arc
                     .lock()
                     .map_err(|_| LuaError::runtime("hooks mutex poisoned"))?;
                 self.lua.registry_value(&hooks[idx])?
@@ -325,5 +348,26 @@ mod tests {
             .load_script_str("hang.lua", "while true do end")
             .unwrap_err();
         assert!(matches!(err, LuaPluginError::InstructionLimitExceeded(1_000)));
+    }
+
+    #[test]
+    fn on_binary_load_and_find_pattern_work() {
+        let proj = sample_project();
+        let mut host = PluginHost::new(SandboxConfig::default()).unwrap();
+        host.load_script_str(
+            "pattern.lua",
+            r#"
+            chimera.on_binary_load(function(project)
+                local hits = project:find_pattern("b8 ?? 00 00 00 c3")
+                for _, addr in ipairs(hits) do
+                    chimera.log("pattern@" .. chimera.hex(addr))
+                end
+            end)
+            "#,
+        )
+        .unwrap();
+        let report = host.run_on_binary_load(proj).unwrap();
+        assert_eq!(report.hooks_executed, 1);
+        assert_eq!(report.logs, vec!["pattern@0x100001020"]);
     }
 }

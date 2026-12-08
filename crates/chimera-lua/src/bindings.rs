@@ -226,6 +226,14 @@ impl UserData for LuaProject {
             Ok(matches)
         });
 
+        methods.add_method("find_pattern", |_, this, spec: String| {
+            let p = lock_project(&this.0)?;
+            let hits = p
+                .search_pattern(&spec, MAX_FIND_BYTES_RESULTS)
+                .map_err(core_err)?;
+            Ok(hits.into_iter().map(|m| m.addr).collect::<Vec<Addr>>())
+        });
+
         methods.add_method("rename", |_, this, (addr, name): (Addr, String)| {
             let mut p = lock_project(&this.0)?;
             p.rename(addr, name).map_err(core_err)

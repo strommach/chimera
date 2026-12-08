@@ -24,6 +24,7 @@ fn main() {
             commands::run_lua_script,
             commands::get_function_cfg,
             commands::decompile_function,
+            commands::search_bytes_pattern,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Chimera desktop application");

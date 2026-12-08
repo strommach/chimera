@@ -2,9 +2,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chimera_core::{
-    export_analysis_json, export_function_dot, Addr, AnalysisOptions, Arch, BasicBlock,
-    ExtractedString, Instruction, LoadOptions, Project, Segment, StringEncoding, StringOptions,
-    Xref, XrefKind,
+    demangle_symbol, export_analysis_json, export_function_dot, Addr, AnalysisOptions, Arch,
+    BasicBlock, ExtractedString, Instruction, LoadOptions, Project, Segment, StringEncoding,
+    StringOptions, Xref, XrefKind,
 };
 use chimera_ir::{decompile_function, DecompiledFunction};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -75,6 +75,12 @@ fn from_bytes(data: &[u8], arch: &str, raw: bool, base: Addr) -> PyResult<PyProj
     Ok(PyProject {
         inner: Arc::new(Mutex::new(proj)),
     })
+}
+
+/// Demangles a Rust or C++ (Itanium ABI) symbol name.
+#[pyfunction]
+fn demangle(name: &str) -> String {
+    demangle_symbol(name)
 }
 
 /// Top-level Chimera reverse engineering project.
@@ -374,6 +380,18 @@ impl PyProject {
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("call project.analyze() first"))?;
         export_analysis_json(&p.image, analysis).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (pattern, limit=1000))]
+    fn search_pattern(&self, py: Python<'_>, pattern: String, limit: usize) -> PyResult<Vec<Addr>> {
+        let shared = Arc::clone(&self.inner);
+        py.allow_threads(move || {
+            let p = shared
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("project mutex poisoned"))?;
+            let hits = p.search_pattern(&pattern, limit).map_err(to_py_err)?;
+            Ok(hits.into_iter().map(|m| m.addr).collect())
+        })
     }
 
     fn __repr__(&self) -> PyResult<String> {
@@ -834,6 +852,7 @@ fn chimera(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(open_binary, m)?)?;
     m.add_function(wrap_pyfunction!(open_project, m)?)?;
     m.add_function(wrap_pyfunction!(from_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(demangle, m)?)?;
     m.add_class::<PyProject>()?;
     m.add_class::<PyFunction>()?;
     m.add_class::<PyBasicBlock>()?;

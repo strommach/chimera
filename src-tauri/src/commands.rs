@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use chimera_core::{
     layout_function_cfg, Addr, AnalysisOptions, Arch, CfgLayout, ExtractedString, LayoutConfig,
-    LoadOptions, Project, ProjectMutation, Segment, XrefKind,
+    LoadOptions, PatternMatch, Project, ProjectMutation, Segment, XrefKind,
 };
 use chimera_ir::{decompile_function as ir_decompile_function, DecompiledFunction};
 use chimera_lua::{PluginHost, SandboxConfig, SharedProject};
@@ -489,6 +489,9 @@ pub fn run_lua_script(
     let shared = state.get_project()?;
     let mut host = PluginHost::new(SandboxConfig::default()).map_err(|e| e.to_string())?;
     host.load_script_file(&path).map_err(|e| e.to_string())?;
+    let load_report = host
+        .run_on_binary_load(Arc::clone(&shared))
+        .map_err(|e| e.to_string())?;
     let report = host
         .run_on_analysis_complete(Arc::clone(&shared))
         .map_err(|e| e.to_string())?;
@@ -502,9 +505,12 @@ pub fn run_lua_script(
         .lock()
         .map_err(|_| "disasm index lock poisoned".to_string())?;
 
+    let mut logs = load_report.logs;
+    logs.extend(report.logs);
+
     Ok(PluginRunOutput {
-        hooks_executed: report.hooks_executed,
-        logs: report.logs,
+        hooks_executed: load_report.hooks_executed + report.hooks_executed,
+        logs,
         can_undo: proj.can_undo(),
         can_redo: proj.can_redo(),
         total_disasm_lines: idx.total_lines(),
@@ -569,4 +575,19 @@ pub fn decompile_function(
         });
 
     Ok(func.map(|f| ir_decompile_function(&proj, f)))
+}
+
+#[tauri::command]
+pub fn search_bytes_pattern(
+    state: State<'_, AppState>,
+    pattern: String,
+    limit: Option<usize>,
+) -> Result<Vec<PatternMatch>, String> {
+    let shared = state.get_project()?;
+    let proj = shared
+        .lock()
+        .map_err(|_| "project lock poisoned".to_string())?;
+    let max_hits = limit.unwrap_or(200).min(2000);
+    proj.search_pattern(&pattern, max_hits)
+        .map_err(|e| e.to_string())
 }

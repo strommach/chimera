@@ -160,6 +160,12 @@ export interface DecompiledFunction {
   pcode: string;
 }
 
+export interface PatternMatch {
+  addr: number;
+  segment: string;
+  matched_bytes: number[];
+}
+
 export const enum RowKind {
   Blank = 0,
   FuncHeader = 1,
@@ -288,6 +294,13 @@ export async function getFunctionCfg(addr: number): Promise<CfgLayout | null> {
 
 export async function decompileFunction(addr: number): Promise<DecompiledFunction | null> {
   return invoke<DecompiledFunction | null>('decompile_function', { addr });
+}
+
+export async function searchBytesPattern(
+  pattern: string,
+  limit = 200,
+): Promise<PatternMatch[]> {
+  return invoke<PatternMatch[]>('search_bytes_pattern', { pattern, limit });
 }
 
 /**

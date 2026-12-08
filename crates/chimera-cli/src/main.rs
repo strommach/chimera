@@ -159,6 +159,20 @@ enum Command {
         pcode: bool,
     },
 
+    /// Search readable segments for a masked hex byte pattern (e.g. "48 8b ?? 00").
+    Search {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Hex pattern with optional wildcards (`??`, `?`, `*`), e.g. "48 8b ?? 00".
+        pattern: String,
+        /// Maximum matches to return.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Emit matches as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// View or incrementally edit annotations in a saved .chimera project database.
     Annotate {
         /// Path to a saved .chimera project database.
@@ -248,6 +262,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             function,
             pcode,
         } => cmd_decompile(target, function, pcode),
+        Command::Search {
+            target,
+            pattern,
+            limit,
+            json,
+        } => cmd_search(target, &pattern, limit, json),
         Command::Annotate {
             project,
             binary,
@@ -391,10 +411,12 @@ fn cmd_analyze(
             host.load_script_file(script_path)?;
         }
         let shared = Arc::new(Mutex::new(project));
+        let load_report = host.run_on_binary_load(Arc::clone(&shared))?;
         let report = host.run_on_analysis_complete(Arc::clone(&shared))?;
         drop(host);
-        plugin_hooks = report.hooks_executed;
-        plugin_logs = report.logs;
+        plugin_hooks = load_report.hooks_executed + report.hooks_executed;
+        plugin_logs.extend(load_report.logs);
+        plugin_logs.extend(report.logs);
         project = Arc::try_unwrap(shared)
             .map_err(|_| "plugin retained unexpected project reference")?
             .into_inner()
@@ -689,6 +711,33 @@ fn cmd_decompile(
         println!("{}", dec.code);
     }
 
+    Ok(())
+}
+
+fn cmd_search(
+    target: TargetArgs,
+    pattern: &str,
+    limit: usize,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let project = target.open_project()?;
+    let matches = project.search_pattern(pattern, limit)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&matches)?);
+        return Ok(());
+    }
+
+    if matches.is_empty() {
+        println!("No matches found for pattern \"{pattern}\".");
+        return Ok(());
+    }
+
+    println!("Found {} match(es) for \"{pattern}\":", matches.len());
+    for m in matches {
+        let hex: Vec<String> = m.matched_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        println!("  0x{:016x}  {:<12}  {}", m.addr, m.segment, hex.join(" "));
+    }
     Ok(())
 }
 
