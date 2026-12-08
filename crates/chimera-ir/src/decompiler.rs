@@ -457,7 +457,8 @@ impl<'a> CEmitter<'a> {
                     if op.inputs.len() >= 2 {
                         let ptr = self.format_vn(&op.inputs[0], &temp_exprs);
                         let val = self.format_vn(&op.inputs[1], &temp_exprs);
-                        stmts.push((Some(op.addr), format!("*(int64_t *)({ptr}) = {val};")));
+                        let ty = c_int_type(op.inputs[1].size);
+                        stmts.push((Some(op.addr), format!("*({ty} *)({ptr}) = {val};")));
                     }
                 }
 

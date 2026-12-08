@@ -209,6 +209,135 @@ impl Lifter for AArch64Lifter {
                 }
             }
 
+            "movk" => {
+                if parts.len() >= 2 {
+                    let dst = parse_atom(parts[0]);
+                    let imm = parse_imm(parts[1]).unwrap_or(0) as u64 & 0xffff;
+                    let shift = parts
+                        .get(2)
+                        .and_then(|s| s.trim().to_ascii_lowercase().strip_prefix("lsl ").and_then(parse_imm))
+                        .unwrap_or(0) as u32;
+                    let clear_mask = !(0xffffu64.wrapping_shl(shift));
+                    let cleared = alloc_temp(&mut self.next_temp, dst.size);
+                    ops.push(PcodeOp::new(
+                        addr,
+                        next_seq(&mut seq),
+                        PcodeOpcode::IntAnd,
+                        Some(cleared.clone()),
+                        vec![dst.clone(), Varnode::constant(clear_mask as i64, dst.size)],
+                    ));
+                    ops.push(PcodeOp::new(
+                        addr,
+                        next_seq(&mut seq),
+                        PcodeOpcode::IntOr,
+                        Some(dst),
+                        vec![
+                            cleared,
+                            Varnode::constant(imm.wrapping_shl(shift) as i64, 8),
+                        ],
+                    ));
+                }
+            }
+
+            "bic" | "bics" | "orn" | "eon" => {
+                if parts.len() >= 3 {
+                    let dst = parse_atom(parts[0]);
+                    let lhs = parse_atom(parts[1]);
+                    let rhs =
+                        parse_shifted_operand(&parts[2..], addr, &mut seq, &mut self.next_temp, &mut ops);
+                    let inv = alloc_temp(&mut self.next_temp, rhs.size);
+                    ops.push(PcodeOp::new(
+                        addr,
+                        next_seq(&mut seq),
+                        PcodeOpcode::IntBitNot,
+                        Some(inv.clone()),
+                        vec![rhs],
+                    ));
+                    let opcode = match mnem {
+                        "bic" | "bics" => PcodeOpcode::IntAnd,
+                        "orn" => PcodeOpcode::IntOr,
+                        _ => PcodeOpcode::IntXor,
+                    };
+                    if let Some(ref name) = dst.name {
+                        self.adrp_pages.remove(name);
+                    }
+                    if dst.is_const() && mnem == "bics" {
+                        self.last_flag = Some(FlagOrigin::Test(lhs, inv));
+                    } else {
+                        ops.push(PcodeOp::new(
+                            addr,
+                            next_seq(&mut seq),
+                            opcode,
+                            Some(dst.clone()),
+                            vec![lhs, inv],
+                        ));
+                        if mnem == "bics" {
+                            self.last_flag = Some(FlagOrigin::ZeroCheck(dst));
+                        }
+                    }
+                }
+            }
+
+            "msub" => {
+                // msub rd, rn, rm, ra -> rd = ra - rn * rm
+                if parts.len() >= 4 {
+                    let dst = parse_atom(parts[0]);
+                    let rn = parse_atom(parts[1]);
+                    let rm = parse_atom(parts[2]);
+                    let ra = parse_atom(parts[3]);
+                    let prod = alloc_temp(&mut self.next_temp, dst.size);
+                    ops.push(PcodeOp::new(
+                        addr,
+                        next_seq(&mut seq),
+                        PcodeOpcode::IntMult,
+                        Some(prod.clone()),
+                        vec![rn, rm],
+                    ));
+                    ops.push(PcodeOp::new(
+                        addr,
+                        next_seq(&mut seq),
+                        PcodeOpcode::IntSub,
+                        Some(dst),
+                        vec![ra, prod],
+                    ));
+                }
+            }
+
+            "ubfx" | "sbfx" => {
+                // ubfx/sbfx rd, rn, #lsb, #width
+                if parts.len() >= 4 {
+                    let dst = parse_atom(parts[0]);
+                    let src = parse_atom(parts[1]);
+                    let lsb = parse_imm(parts[2]).unwrap_or(0);
+                    let width = parse_imm(parts[3]).unwrap_or(8).clamp(1, 63) as u32;
+                    let shifted = if lsb != 0 {
+                        let t = alloc_temp(&mut self.next_temp, src.size);
+                        ops.push(PcodeOp::new(
+                            addr,
+                            next_seq(&mut seq),
+                            if mnem == "sbfx" {
+                                PcodeOpcode::IntSRight
+                            } else {
+                                PcodeOpcode::IntRight
+                            },
+                            Some(t.clone()),
+                            vec![src, Varnode::constant(lsb, 8)],
+                        ));
+                        t
+                    } else {
+                        src
+                    };
+                    let mask = ((1u64 << width) - 1) as i64;
+                    ops.push(PcodeOp::new(
+                        addr,
+                        next_seq(&mut seq),
+                        PcodeOpcode::IntAnd,
+                        Some(dst),
+                        vec![shifted, Varnode::constant(mask, 8)],
+                    ));
+                }
+            }
+
             "madd" => {
                 // madd rd, rn, rm, ra -> rd = rn * rm + ra
                 if parts.len() >= 4 {
@@ -261,16 +390,17 @@ impl Lifter for AArch64Lifter {
                 }
             }
 
-            "ldr" | "ldrb" | "ldrh" | "ldrsw" | "ldrsh" | "ldrsb" => {
+            "ldr" | "ldrb" | "ldrh" | "ldrsw" | "ldrsh" | "ldrsb" | "ldur" | "ldurb" | "ldurh"
+            | "ldursw" | "ldursh" | "ldursb" => {
                 if parts.len() >= 2 {
                     let dst = parse_atom(parts[0]);
                     if is_arm_callee_saved(&dst) && parts[1].contains("sp") {
                         return ops;
                     }
                     let mem_size = match mnem {
-                        "ldrb" | "ldrsb" => 1,
-                        "ldrh" | "ldrsh" => 2,
-                        "ldrsw" => 4,
+                        "ldrb" | "ldrsb" | "ldurb" | "ldursb" => 1,
+                        "ldrh" | "ldrsh" | "ldurh" | "ldursh" => 2,
+                        "ldrsw" | "ldursw" => 4,
                         _ => dst.size,
                     };
                     if let Some(PcRelHint::MemBaseDisp { base_reg, disp }) = &insn.pc_rel_hint {
@@ -309,18 +439,19 @@ impl Lifter for AArch64Lifter {
                 }
             }
 
-            "str" | "strb" | "strh" => {
+            "str" | "strb" | "strh" | "stur" | "sturb" | "sturh" => {
                 if parts.len() >= 2 {
-                    let src = parse_atom(parts[0]);
+                    let mut src = parse_atom(parts[0]);
                     let mem_str = parts[1..].join(", ");
                     if is_arm_callee_saved(&src) && mem_str.contains("sp") {
                         return ops;
                     }
                     let mem_size = match mnem {
-                        "strb" => 1,
-                        "strh" => 2,
+                        "strb" | "sturb" => 1,
+                        "strh" | "sturh" => 2,
                         _ => src.size,
                     };
+                    src.size = mem_size;
                     if let Some(stack_vn) = parse_arm_stack_mem(&mem_str, mem_size) {
                         ops.push(PcodeOp::new(
                             addr,
@@ -343,8 +474,66 @@ impl Lifter for AArch64Lifter {
                 }
             }
 
-            // Elide standard ARM64 prologue/epilogue callee-saved spills (`stp x29, x30, [sp, ...]`).
-            "stp" | "ldp" => {}
+            // Elide standard ARM64 prologue/epilogue callee-saved spills (`stp x29, x30, [sp, ...]`),
+            // but lift non-prologue pair stores/loads (e.g., struct zeroing `stp xzr, xzr, [x21]`).
+            "stp" => {
+                if parts.len() >= 3 {
+                    let r1 = parse_atom(parts[0]);
+                    let r2 = parse_atom(parts[1]);
+                    let mem_str = parts[2..].join(", ");
+                    if mem_str.contains("sp") && (is_arm_callee_saved(&r1) || is_arm_callee_saved(&r2)) {
+                        return ops;
+                    }
+                    let elem_sz = r1.size;
+                    if let Some(stack1) = parse_arm_stack_mem(&mem_str, elem_sz) {
+                        let stack2 = Varnode::stack(stack1.offset + elem_sz as i64, elem_sz);
+                        ops.push(PcodeOp::new(addr, next_seq(&mut seq), PcodeOpcode::Copy, Some(stack1), vec![r1]));
+                        ops.push(PcodeOp::new(addr, next_seq(&mut seq), PcodeOpcode::Copy, Some(stack2), vec![r2]));
+                    } else if let Some(addr1) =
+                        parse_arm_mem_addr(&mem_str, addr, &mut seq, &mut self.next_temp, &mut ops)
+                    {
+                        ops.push(PcodeOp::new(addr, next_seq(&mut seq), PcodeOpcode::Store, None, vec![addr1.clone(), r1]));
+                        let addr2 = alloc_temp(&mut self.next_temp, 8);
+                        ops.push(PcodeOp::new(
+                            addr,
+                            next_seq(&mut seq),
+                            PcodeOpcode::IntAdd,
+                            Some(addr2.clone()),
+                            vec![addr1, Varnode::constant(elem_sz as i64, 8)],
+                        ));
+                        ops.push(PcodeOp::new(addr, next_seq(&mut seq), PcodeOpcode::Store, None, vec![addr2, r2]));
+                    }
+                }
+            }
+            "ldp" => {
+                if parts.len() >= 3 {
+                    let r1 = parse_atom(parts[0]);
+                    let r2 = parse_atom(parts[1]);
+                    let mem_str = parts[2..].join(", ");
+                    if mem_str.contains("sp") && (is_arm_callee_saved(&r1) || is_arm_callee_saved(&r2)) {
+                        return ops;
+                    }
+                    let elem_sz = r1.size;
+                    if let Some(stack1) = parse_arm_stack_mem(&mem_str, elem_sz) {
+                        let stack2 = Varnode::stack(stack1.offset + elem_sz as i64, elem_sz);
+                        ops.push(PcodeOp::new(addr, next_seq(&mut seq), PcodeOpcode::Copy, Some(r1), vec![stack1]));
+                        ops.push(PcodeOp::new(addr, next_seq(&mut seq), PcodeOpcode::Copy, Some(r2), vec![stack2]));
+                    } else if let Some(addr1) =
+                        parse_arm_mem_addr(&mem_str, addr, &mut seq, &mut self.next_temp, &mut ops)
+                    {
+                        ops.push(PcodeOp::new(addr, next_seq(&mut seq), PcodeOpcode::Load, Some(r1), vec![addr1.clone()]));
+                        let addr2 = alloc_temp(&mut self.next_temp, 8);
+                        ops.push(PcodeOp::new(
+                            addr,
+                            next_seq(&mut seq),
+                            PcodeOpcode::IntAdd,
+                            Some(addr2.clone()),
+                            vec![addr1, Varnode::constant(elem_sz as i64, 8)],
+                        ));
+                        ops.push(PcodeOp::new(addr, next_seq(&mut seq), PcodeOpcode::Load, Some(r2), vec![addr2]));
+                    }
+                }
+            }
 
             "cmp" => {
                 if parts.len() >= 2 {
@@ -432,6 +621,53 @@ impl Lifter for AArch64Lifter {
                         PcodeOpcode::Select,
                         Some(dst),
                         vec![cond_vn, t_val, f_val],
+                    ));
+                }
+            }
+
+            "cinc" | "cinv" | "cneg" => {
+                if parts.len() >= 3 {
+                    let dst = parse_atom(parts[0]);
+                    let src = parse_atom(parts[1]);
+                    let cond = arm64_cond(parts[2]).unwrap_or(CondCode::Ne);
+                    let (cond_ops, cond_vn) = build_condition_op(
+                        addr,
+                        &mut seq,
+                        &mut self.next_temp,
+                        self.last_flag.as_ref(),
+                        cond,
+                    );
+                    ops.extend(cond_ops);
+                    let alt = alloc_temp(&mut self.next_temp, src.size);
+                    match mnem {
+                        "cinc" => ops.push(PcodeOp::new(
+                            addr,
+                            next_seq(&mut seq),
+                            PcodeOpcode::IntAdd,
+                            Some(alt.clone()),
+                            vec![src.clone(), Varnode::constant(1, dst.size)],
+                        )),
+                        "cinv" => ops.push(PcodeOp::new(
+                            addr,
+                            next_seq(&mut seq),
+                            PcodeOpcode::IntBitNot,
+                            Some(alt.clone()),
+                            vec![src.clone()],
+                        )),
+                        _ => ops.push(PcodeOp::new(
+                            addr,
+                            next_seq(&mut seq),
+                            PcodeOpcode::IntNegate,
+                            Some(alt.clone()),
+                            vec![src.clone()],
+                        )),
+                    }
+                    ops.push(PcodeOp::new(
+                        addr,
+                        next_seq(&mut seq),
+                        PcodeOpcode::Select,
+                        Some(dst),
+                        vec![cond_vn, alt, src],
                     ));
                 }
             }

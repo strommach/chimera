@@ -104,12 +104,14 @@ impl X86Lifter {
                     return;
                 }
                 let addr_vn = self.compute_mem_addr(insn, addr, seq, ops);
+                let mut stored = value;
+                stored.size = mem_size;
                 ops.push(PcodeOp::new(
                     addr,
                     next_seq(seq),
                     PcodeOpcode::Store,
                     None,
-                    vec![addr_vn, value],
+                    vec![addr_vn, stored],
                 ));
             }
             _ => {}
@@ -328,7 +330,7 @@ impl Lifter for X86Lifter {
                 self.write_operand(&decoded, 0, eff_addr, addr, &mut seq, &mut ops);
             }
 
-            Mnemonic::Add => {
+            Mnemonic::Add | Mnemonic::Adc => {
                 // Elide `add rsp, imm` stack teardown.
                 if decoded.op_kind(0) == OpKind::Register
                     && is_stack_or_frame_reg(&reg_varnode(decoded.op_register(0)))
@@ -337,13 +339,59 @@ impl Lifter for X86Lifter {
                 }
                 self.lift_binary_alu(&decoded, PcodeOpcode::IntAdd, addr, &mut seq, &mut ops);
             }
-            Mnemonic::Sub => {
+            Mnemonic::Sub | Mnemonic::Sbb => {
                 if decoded.op_kind(0) == OpKind::Register
                     && is_stack_or_frame_reg(&reg_varnode(decoded.op_register(0)))
                 {
                     return ops;
                 }
                 self.lift_binary_alu(&decoded, PcodeOpcode::IntSub, addr, &mut seq, &mut ops);
+            }
+            Mnemonic::Div | Mnemonic::Idiv => {
+                let divisor = self.read_operand(&decoded, 0, addr, &mut seq, &mut ops);
+                let sz = divisor.size;
+                let dividend = Varnode::reg("rax", sz);
+                let opcode = if decoded.mnemonic() == Mnemonic::Idiv {
+                    PcodeOpcode::IntSDiv
+                } else {
+                    PcodeOpcode::IntUDiv
+                };
+                ops.push(PcodeOp::new(
+                    addr,
+                    next_seq(&mut seq),
+                    opcode,
+                    Some(Varnode::reg("rax", sz)),
+                    vec![dividend, divisor],
+                ));
+            }
+            Mnemonic::Xchg => {
+                let a = self.read_operand(&decoded, 0, addr, &mut seq, &mut ops);
+                let b = self.read_operand(&decoded, 1, addr, &mut seq, &mut ops);
+                if a.base_key() != b.base_key() {
+                    let tmp = alloc_temp(&mut self.next_temp, a.size);
+                    ops.push(PcodeOp::new(
+                        addr,
+                        next_seq(&mut seq),
+                        PcodeOpcode::Copy,
+                        Some(tmp.clone()),
+                        vec![a],
+                    ));
+                    self.write_operand(&decoded, 0, b, addr, &mut seq, &mut ops);
+                    self.write_operand(&decoded, 1, tmp, addr, &mut seq, &mut ops);
+                }
+            }
+            Mnemonic::Bt => {
+                let base = self.read_operand(&decoded, 0, addr, &mut seq, &mut ops);
+                let bit = self.read_operand(&decoded, 1, addr, &mut seq, &mut ops);
+                let mask = alloc_temp(&mut self.next_temp, base.size);
+                ops.push(PcodeOp::new(
+                    addr,
+                    next_seq(&mut seq),
+                    PcodeOpcode::IntLeft,
+                    Some(mask.clone()),
+                    vec![Varnode::constant(1, base.size), bit],
+                ));
+                self.last_flag = Some(FlagOrigin::Test(base, mask));
             }
             Mnemonic::Imul => {
                 if decoded.op_count() == 3 {
