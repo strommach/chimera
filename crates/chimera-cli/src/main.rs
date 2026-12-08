@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chimera_core::{
     create_disassembler, export_analysis_json, export_function_dot, extract_strings,
     is_chimera_project_path, Addr, AnalysisOptions, Arch, LoadOptions, Project, StringOptions,
 };
+use chimera_lua::{PluginHost, SandboxConfig};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -77,6 +79,12 @@ enum Command {
         /// Force re-analysis even when opening a cached .chimera project.
         #[arg(long)]
         force: bool,
+        /// Run one or more sandboxed Luau plugin scripts after analysis completes.
+        #[arg(long = "script")]
+        scripts: Vec<PathBuf>,
+        /// Auto-load plugins from ~/.config/chimera/plugins/.
+        #[arg(long)]
+        load_plugins: bool,
         /// Write output to a .chimera project database (if ending in .chimera) or JSON report.
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -198,9 +206,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             target,
             min_str_len,
             force,
+            scripts,
+            load_plugins,
             output,
             limit,
-        } => cmd_analyze(target, min_str_len, force, output, limit),
+        } => cmd_analyze(target, min_str_len, force, scripts, load_plugins, output, limit),
         Command::Disasm {
             target,
             function,
@@ -325,6 +335,8 @@ fn cmd_analyze(
     target: TargetArgs,
     min_str_len: usize,
     force: bool,
+    scripts: Vec<PathBuf>,
+    load_plugins: bool,
     output: Option<PathBuf>,
     limit: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -347,6 +359,29 @@ fn cmd_analyze(
         false
     };
     let analyze_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let mut plugin_logs = Vec::new();
+    let mut plugin_hooks = 0usize;
+    if load_plugins || !scripts.is_empty() {
+        let mut host = PluginHost::new(SandboxConfig::default())?;
+        if load_plugins {
+            if let Some(dir) = PluginHost::default_plugins_dir() {
+                host.load_plugins_dir(dir)?;
+            }
+        }
+        for script_path in &scripts {
+            host.load_script_file(script_path)?;
+        }
+        let shared = Arc::new(Mutex::new(project));
+        let report = host.run_on_analysis_complete(Arc::clone(&shared))?;
+        drop(host);
+        plugin_hooks = report.hooks_executed;
+        plugin_logs = report.logs;
+        project = Arc::try_unwrap(shared)
+            .map_err(|_| "plugin retained unexpected project reference")?
+            .into_inner()
+            .map_err(|_| "project mutex poisoned")?;
+    }
 
     let analysis = project.analysis.as_ref().unwrap();
     let total_blocks: usize = analysis.functions.iter().map(|f| f.blocks.len()).sum();
@@ -379,6 +414,13 @@ fn cmd_analyze(
         analysis.xrefs.len(),
         analysis.strings.len()
     );
+
+    if plugin_hooks > 0 || !plugin_logs.is_empty() {
+        println!("\nPlugins ({plugin_hooks} hook(s) executed):");
+        for line in &plugin_logs {
+            println!("  {line}");
+        }
+    }
 
     if limit > 0 && !analysis.functions.is_empty() {
         println!("\nFunctions (showing up to {limit}):");
