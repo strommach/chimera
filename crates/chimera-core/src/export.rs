@@ -73,6 +73,7 @@ pub fn export_function_dot(func: &Function) -> String {
             EdgeKind::ConditionalFalse => ("#e06c75", "solid"),
             EdgeKind::Unconditional => ("#61afef", "solid"),
             EdgeKind::Fallthrough => ("#abb2bf", "dashed"),
+            EdgeKind::Switch => ("#c678dd", "solid"),
         };
         let _ = writeln!(
             dot,

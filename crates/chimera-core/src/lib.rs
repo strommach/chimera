@@ -16,8 +16,8 @@ pub mod types;
 pub mod unwind;
 
 pub use analysis::{
-    analyze_image, AnalysisOptions, AnalysisResult, BasicBlock, CfgEdge, EdgeKind, Function, Xref,
-    XrefKind,
+    analyze_image, AnalysisOptions, AnalysisResult, BasicBlock, CfgEdge, EdgeKind, Function,
+    JumpTable, Xref, XrefKind,
 };
 pub use annotations::{Annotations, ProjectEvent, ProjectMutation, UndoEntry, UndoStack};
 pub use cfg_layout::{

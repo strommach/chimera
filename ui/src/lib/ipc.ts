@@ -102,7 +102,8 @@ export type EdgeKind =
   | 'fallthrough'
   | 'conditional_true'
   | 'conditional_false'
-  | 'unconditional';
+  | 'unconditional'
+  | 'switch';
 
 export interface CfgInsnLine {
   addr: number;

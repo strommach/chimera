@@ -266,7 +266,7 @@ pub fn layout_function_cfg(
         let src_x = match edge.kind {
             EdgeKind::ConditionalFalse => ux + uw * 0.30,
             EdgeKind::ConditionalTrue => ux + uw * 0.70,
-            EdgeKind::Unconditional | EdgeKind::Fallthrough => ux + uw * 0.50,
+            EdgeKind::Unconditional | EdgeKind::Fallthrough | EdgeKind::Switch => ux + uw * 0.50,
         };
         let src_y = uy + uh;
         let dst_x = vx + vw * 0.50;

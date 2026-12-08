@@ -241,6 +241,8 @@
         return '#61afef';
       case 'fallthrough':
         return '#8e98ab';
+      case 'switch':
+        return '#c678dd';
     }
   }
 

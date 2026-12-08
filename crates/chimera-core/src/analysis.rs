@@ -18,6 +18,18 @@ pub enum EdgeKind {
     ConditionalTrue,
     ConditionalFalse,
     Unconditional,
+    Switch,
+}
+
+/// Recovered indirect jump table backing a multi-way switch branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JumpTable {
+    /// Address of the terminating indirect branch instruction (`jmp reg`, `br reg`, etc.).
+    pub branch_addr: Addr,
+    /// Virtual address of the jump table data in memory.
+    pub table_addr: Addr,
+    /// Ordered case target addresses (index = case value 0, 1, 2, ...).
+    pub targets: Vec<Addr>,
 }
 
 /// Directed control-flow edge between two basic block start addresses.
@@ -57,6 +69,8 @@ pub struct Function {
     pub edges: Vec<CfgEdge>,
     pub callees: Vec<Addr>,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jump_tables: Vec<JumpTable>,
 }
 
 impl Function {
@@ -337,6 +351,7 @@ fn analyze_single_function(
     let mut worklist: VecDeque<Addr> = VecDeque::new();
     let mut visited_starts: FxHashSet<Addr> = FxHashSet::default();
     let mut callees: BTreeSet<Addr> = BTreeSet::new();
+    let mut jump_tables: FxHashMap<Addr, JumpTable> = FxHashMap::default();
 
     leaders.insert(entry);
     worklist.push_back(entry);
@@ -417,7 +432,23 @@ fn analyze_single_function(
                     }
                     break;
                 }
-                FlowKind::IndirectBranch | FlowKind::Return | FlowKind::Trap => {
+                FlowKind::IndirectBranch => {
+                    if let Some(jt) = try_recover_jump_table(
+                        image,
+                        entry,
+                        pc,
+                        &decoded,
+                        known_funcs,
+                    ) {
+                        for &target in &jt.targets {
+                            leaders.insert(target);
+                            worklist.push_back(target);
+                        }
+                        jump_tables.insert(pc, jt);
+                    }
+                    break;
+                }
+                FlowKind::Return | FlowKind::Trap => {
                     break;
                 }
             }
@@ -564,8 +595,10 @@ fn analyze_single_function(
         }
 
         // Connect CFG edges from the block's terminating instruction.
-        if let Some(last) = block.last_instruction() {
-            match last.flow {
+        if let Some((last_addr, last_flow)) =
+            block.last_instruction().map(|i| (i.addr, i.flow))
+        {
+            match last_flow {
                 FlowKind::Next | FlowKind::Call(_) | FlowKind::IndirectCall => {
                     if block_starts.contains(&blk_end) {
                         block.successors.push((blk_end, EdgeKind::Fallthrough));
@@ -608,7 +641,37 @@ fn analyze_single_function(
                         pred_map.entry(blk_end).or_default().push(blk_start);
                     }
                 }
-                FlowKind::IndirectBranch | FlowKind::Return | FlowKind::Trap => {}
+                FlowKind::IndirectBranch => {
+                    if let Some(jt) = jump_tables.get(&last_addr) {
+                        if image.address_space.is_mapped(jt.table_addr) {
+                            xrefs.push(Xref {
+                                from_addr: last_addr,
+                                to_addr: jt.table_addr,
+                                from_func: Some(entry),
+                                kind: XrefKind::Data,
+                            });
+                        }
+                        let mut seen_targets = FxHashSet::default();
+                        for &target in &jt.targets {
+                            if seen_targets.insert(target) && block_starts.contains(&target) {
+                                block.successors.push((target, EdgeKind::Switch));
+                                edges.push(CfgEdge {
+                                    from: blk_start,
+                                    to: target,
+                                    kind: EdgeKind::Switch,
+                                });
+                                pred_map.entry(target).or_default().push(blk_start);
+                                xrefs.push(Xref {
+                                    from_addr: last_addr,
+                                    to_addr: target,
+                                    from_func: Some(entry),
+                                    kind: XrefKind::Jump,
+                                });
+                            }
+                        }
+                    }
+                }
+                FlowKind::Return | FlowKind::Trap => {}
             }
         }
     }
@@ -624,6 +687,9 @@ fn analyze_single_function(
     let size: u64 = blocks.iter().map(BasicBlock::byte_size).sum();
     let name = resolve_function_name(image, entry);
 
+    let mut jump_tables_vec: Vec<JumpTable> = jump_tables.into_values().collect();
+    jump_tables_vec.sort_by_key(|jt| jt.branch_addr);
+
     Some(FunctionOutput {
         function: Function {
             entry,
@@ -632,9 +698,302 @@ fn analyze_single_function(
             edges,
             callees: callees.into_iter().collect(),
             size,
+            jump_tables: jump_tables_vec,
         },
         xrefs,
     })
+}
+
+/// Attempts to recover a compiler-generated switch jump table ending at `branch_addr`.
+fn try_recover_jump_table(
+    image: &BinaryImage,
+    func_entry: Addr,
+    branch_addr: Addr,
+    decoded: &BTreeMap<Addr, Instruction>,
+    known_funcs: &FxHashSet<Addr>,
+) -> Option<JumpTable> {
+    // Gather up to 16 decoded instructions up to and including `branch_addr`.
+    let window: Vec<&Instruction> = decoded
+        .range(..=branch_addr)
+        .rev()
+        .take(16)
+        .map(|(_, ins)| ins)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let branch_insn = *window.last()?;
+
+    // Look for an optional upper bound `cmp ..., #N` followed by an unsigned branch (`ja`/`jae`/`b.hi`/`b.hs`).
+    let bound = detect_switch_bound(&window);
+    let max_entries = bound.unwrap_or(128).min(256);
+    if max_entries < 2 {
+        return None;
+    }
+
+    let align = image.arch.min_instruction_align();
+    // Valid jump-table targets must be aligned, executable, within a reasonable intra-function window,
+    // and not another known function entry.
+    let is_valid_case = |target: Addr| -> bool {
+        if target == 0 || target % align != 0 || !image.address_space.is_executable(target) {
+            return false;
+        }
+        if target != func_entry && known_funcs.contains(&target) {
+            return false;
+        }
+        // Keep targets within [func_entry, func_entry + 1 MiB) (or within 64 KiB before branch).
+        let lo = func_entry.min(branch_addr.saturating_sub(0x1_0000));
+        let hi = branch_addr.saturating_add(0x10_0000);
+        target >= lo && target < hi
+    };
+
+    match image.arch {
+        crate::types::Arch::X86 | crate::types::Arch::X86_64 => {
+            // Find the closest table address referenced in `window` (e.g., `lea reg, [rip + table]` or `jmp [idx*8 + table]`).
+            let table_addr = branch_insn
+                .data_refs
+                .first()
+                .copied()
+                .or_else(|| {
+                    window
+                        .iter()
+                        .rev()
+                        .skip(1)
+                        .take(8)
+                        .find_map(|ins| ins.data_refs.first().copied())
+                })?;
+
+            if !image.address_space.is_mapped(table_addr) {
+                return None;
+            }
+
+            // Detect whether this is a 32-bit signed PIC relative table (`movsxd ... dword ptr` + `add`)
+            // or a direct pointer table (`qword ptr` / `dword ptr`).
+            let has_rel32_pattern = window.iter().rev().skip(1).take(6).any(|ins| {
+                matches!(ins.mnemonic.as_str(), "movsxd" | "movsx")
+                    || (ins.mnemonic == "mov" && ins.operands.contains("dword ptr"))
+            }) && window
+                .iter()
+                .rev()
+                .skip(1)
+                .take(4)
+                .any(|ins| ins.mnemonic == "add");
+
+            let mut targets = Vec::new();
+            if has_rel32_pattern {
+                for idx in 0..max_entries {
+                    let entry_va = table_addr.saturating_add((idx as u64) * 4);
+                    let Ok(off) = image.address_space.read_u32(entry_va) else {
+                        break;
+                    };
+                    let target = table_addr.wrapping_add_signed(off as i32 as i64);
+                    if !is_valid_case(target) {
+                        break;
+                    }
+                    targets.push(target);
+                }
+            } else {
+                let ptr_sz = image.arch.pointer_size() as u64;
+                for idx in 0..max_entries {
+                    let entry_va = table_addr.saturating_add((idx as u64) * ptr_sz);
+                    let target = if ptr_sz == 8 {
+                        let Ok(v) = image.address_space.read_u64(entry_va) else {
+                            break;
+                        };
+                        v
+                    } else {
+                        let Ok(v) = image.address_space.read_u32(entry_va) else {
+                            break;
+                        };
+                        v as u64
+                    };
+                    if !is_valid_case(target) {
+                        break;
+                    }
+                    targets.push(target);
+                }
+            }
+
+            if targets.len() >= 2 {
+                Some(JumpTable {
+                    branch_addr,
+                    table_addr,
+                    targets,
+                })
+            } else {
+                None
+            }
+        }
+        crate::types::Arch::AArch64 => {
+            // Reconstruct ADRP+ADD table address and optional ADR base label inside the window.
+            let mut adrp_pages: FxHashMap<String, Addr> = FxHashMap::default();
+            let mut table_addr: Option<Addr> = None;
+            let mut rel_base: Option<Addr> = None;
+            let mut load_kind: Option<(&str, u32)> = None; // (mnemonic, shift)
+
+            for ins in &window {
+                if let Some(hint) = &ins.pc_rel_hint {
+                    match hint {
+                        PcRelHint::Adrp { dst_reg, page } => {
+                            adrp_pages.insert(dst_reg.clone(), *page);
+                        }
+                        PcRelHint::AddImm {
+                            dst_reg,
+                            src_reg,
+                            imm,
+                        } => {
+                            if let Some(&page) = adrp_pages.get(src_reg) {
+                                table_addr = Some(page.wrapping_add(*imm));
+                            }
+                            adrp_pages.remove(dst_reg);
+                        }
+                        PcRelHint::MemBaseDisp { .. } => {}
+                    }
+                }
+                if ins.mnemonic == "adr" {
+                    if let Some(&target) = ins.data_refs.first() {
+                        if table_addr.is_none() {
+                            table_addr = Some(target);
+                        } else {
+                            rel_base = Some(target);
+                        }
+                    }
+                }
+                if matches!(
+                    ins.mnemonic.as_str(),
+                    "ldrsw" | "ldrh" | "ldrsh" | "ldrb" | "ldrsb" | "ldr"
+                ) {
+                    load_kind = Some((ins.mnemonic.as_str(), 0));
+                }
+                if ins.mnemonic == "add" && ins.operands.contains("lsl #2") {
+                    if let Some((m, _)) = load_kind {
+                        load_kind = Some((m, 2));
+                    }
+                }
+            }
+
+            let table_addr = table_addr?;
+            if !image.address_space.is_mapped(table_addr) {
+                return None;
+            }
+            let base = rel_base.unwrap_or(table_addr);
+            let (ld_mnem, shift) = load_kind.unwrap_or(("ldrsw", 0));
+
+            let mut targets = Vec::new();
+            for idx in 0..max_entries {
+                let target = match ld_mnem {
+                    "ldrsw" => {
+                        let Ok(v) = image
+                            .address_space
+                            .read_u32(table_addr.saturating_add((idx as u64) * 4))
+                        else {
+                            break;
+                        };
+                        let delta = (v as i32 as i64).wrapping_shl(shift);
+                        base.wrapping_add_signed(delta)
+                    }
+                    "ldrh" => {
+                        let Ok(v) = image
+                            .address_space
+                            .read_u16(table_addr.saturating_add((idx as u64) * 2))
+                        else {
+                            break;
+                        };
+                        base.wrapping_add((v as u64).wrapping_shl(shift))
+                    }
+                    "ldrsh" => {
+                        let Ok(v) = image
+                            .address_space
+                            .read_u16(table_addr.saturating_add((idx as u64) * 2))
+                        else {
+                            break;
+                        };
+                        let delta = (v as i16 as i64).wrapping_shl(shift);
+                        base.wrapping_add_signed(delta)
+                    }
+                    "ldrb" => {
+                        let Ok(v) = image
+                            .address_space
+                            .read_u8(table_addr.saturating_add(idx as u64))
+                        else {
+                            break;
+                        };
+                        base.wrapping_add((v as u64).wrapping_shl(shift))
+                    }
+                    "ldrsb" => {
+                        let Ok(v) = image
+                            .address_space
+                            .read_u8(table_addr.saturating_add(idx as u64))
+                        else {
+                            break;
+                        };
+                        let delta = (v as i8 as i64).wrapping_shl(shift);
+                        base.wrapping_add_signed(delta)
+                    }
+                    _ => {
+                        let Ok(v) = image
+                            .address_space
+                            .read_u64(table_addr.saturating_add((idx as u64) * 8))
+                        else {
+                            break;
+                        };
+                        v
+                    }
+                };
+                if !is_valid_case(target) {
+                    break;
+                }
+                targets.push(target);
+            }
+
+            if targets.len() >= 2 {
+                Some(JumpTable {
+                    branch_addr,
+                    table_addr,
+                    targets,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn detect_switch_bound(window: &[&Instruction]) -> Option<usize> {
+    for i in (0..window.len()).rev() {
+        let ins = window[i];
+        let is_inclusive_hi = matches!(ins.mnemonic.as_str(), "ja" | "jnbe" | "b.hi");
+        let is_exclusive_hi = matches!(ins.mnemonic.as_str(), "jae" | "jnb" | "b.hs" | "b.cs");
+        if !(is_inclusive_hi || is_exclusive_hi) {
+            continue;
+        }
+        // Scan backwards up to 3 instructions for `cmp reg, imm`.
+        for j in (i.saturating_sub(3)..i).rev() {
+            if window[j].mnemonic == "cmp" {
+                if let Some((_, rhs)) = window[j].operands.rsplit_once(',') {
+                    if let Some(val) = parse_imm_u64(rhs) {
+                        if val <= 512 {
+                            return Some(if is_inclusive_hi {
+                                (val + 1) as usize
+                            } else {
+                                val as usize
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_imm_u64(tok: &str) -> Option<u64> {
+    let t = tok.trim().trim_start_matches('#');
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
 }
 
 fn finish_block(instructions: Vec<Instruction>) -> BasicBlock {
@@ -765,5 +1124,64 @@ mod tests {
                 .any(|x| x.from_addr == 0x1004 && x.kind == XrefKind::String),
             "expected ADRP+ADD string xref to 0x2020, got {string_xrefs:?}"
         );
+    }
+
+    #[test]
+    fn recovers_x86_64_pic_jump_table_switch_edges() {
+        // 0x1000: cmp edi, 2                        (83 ff 02)
+        // 0x1003: ja  0x1040                        (77 3b)
+        // 0x1005: lea rdx, [rip + 0x54]             (48 8d 15 54 00 00 00) -> 0x100c + 0x54 = 0x1060
+        // 0x100c: movsxd rax, dword ptr [rdx+rdi*4] (48 63 04 ba)
+        // 0x1010: add rax, rdx                      (48 01 d0)
+        // 0x1013: jmp rax                           (ff e0)
+        // 0x1020: mov eax, 10; ret
+        // 0x1030: mov eax, 20; ret
+        // 0x1040: xor eax, eax; ret                 (default + case 2)
+        // 0x1060: int32_t table[3] = { 0x1020 - 0x1060, 0x1030 - 0x1060, 0x1040 - 0x1060 }
+        let mut blob = vec![0x90u8; 0x80];
+        let entry_code: &[u8] = &[
+            0x83, 0xff, 0x02,
+            0x77, 0x3b,
+            0x48, 0x8d, 0x15, 0x54, 0x00, 0x00, 0x00,
+            0x48, 0x63, 0x04, 0xba,
+            0x48, 0x01, 0xd0,
+            0xff, 0xe0,
+        ];
+        blob[0x00..entry_code.len()].copy_from_slice(entry_code);
+        blob[0x20..0x26].copy_from_slice(&[0xb8, 0x0a, 0x00, 0x00, 0x00, 0xc3]);
+        blob[0x30..0x36].copy_from_slice(&[0xb8, 0x14, 0x00, 0x00, 0x00, 0xc3]);
+        blob[0x40..0x43].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+
+        let offsets: [i32; 3] = [-0x40, -0x30, -0x20];
+        for (i, off) in offsets.iter().enumerate() {
+            blob[0x60 + i * 4..0x64 + i * 4].copy_from_slice(&off.to_le_bytes());
+        }
+
+        let mut proj = Project::from_bytes(
+            blob,
+            &LoadOptions {
+                arch_hint: Some(Arch::X86_64),
+                base_addr: 0x1000,
+                force_raw: true,
+            },
+        )
+        .unwrap();
+        let analysis = proj.analyze(&AnalysisOptions::default()).unwrap();
+        let f = analysis.function_at(0x1000).unwrap();
+
+        assert_eq!(f.jump_tables.len(), 1);
+        assert_eq!(f.jump_tables[0].branch_addr, 0x1013);
+        assert_eq!(f.jump_tables[0].table_addr, 0x1060);
+        assert_eq!(f.jump_tables[0].targets, vec![0x1020, 0x1030, 0x1040]);
+
+        assert!(f.block_at(0x1020).is_some());
+        assert!(f.block_at(0x1030).is_some());
+        assert!(f.block_at(0x1040).is_some());
+        let switch_edges: Vec<_> = f
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Switch)
+            .collect();
+        assert_eq!(switch_edges.len(), 3);
     }
 }
