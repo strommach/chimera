@@ -376,11 +376,11 @@ impl Lifter for AArch64Lifter {
                 }
             }
 
-            "csel" => {
+            "csel" | "csinc" | "csinv" | "csneg" => {
                 if parts.len() >= 4 {
                     let dst = parse_atom(parts[0]);
                     let t_val = parse_atom(parts[1]);
-                    let f_val = parse_atom(parts[2]);
+                    let raw_f = parse_atom(parts[2]);
                     let cond = arm64_cond(parts[3]).unwrap_or(CondCode::Ne);
                     let (cond_ops, cond_vn) = build_condition_op(
                         addr,
@@ -390,6 +390,42 @@ impl Lifter for AArch64Lifter {
                         cond,
                     );
                     ops.extend(cond_ops);
+                    let f_val = match mnem {
+                        "csinc" => {
+                            let t = alloc_temp(&mut self.next_temp, raw_f.size);
+                            ops.push(PcodeOp::new(
+                                addr,
+                                next_seq(&mut seq),
+                                PcodeOpcode::IntAdd,
+                                Some(t.clone()),
+                                vec![raw_f, Varnode::constant(1, dst.size)],
+                            ));
+                            t
+                        }
+                        "csinv" => {
+                            let t = alloc_temp(&mut self.next_temp, raw_f.size);
+                            ops.push(PcodeOp::new(
+                                addr,
+                                next_seq(&mut seq),
+                                PcodeOpcode::IntBitNot,
+                                Some(t.clone()),
+                                vec![raw_f],
+                            ));
+                            t
+                        }
+                        "csneg" => {
+                            let t = alloc_temp(&mut self.next_temp, raw_f.size);
+                            ops.push(PcodeOp::new(
+                                addr,
+                                next_seq(&mut seq),
+                                PcodeOpcode::IntNegate,
+                                Some(t.clone()),
+                                vec![raw_f],
+                            ));
+                            t
+                        }
+                        _ => raw_f,
+                    };
                     ops.push(PcodeOp::new(
                         addr,
                         next_seq(&mut seq),
