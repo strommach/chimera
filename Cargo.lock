@@ -448,7 +448,6 @@ dependencies = [
  "chimera-core",
  "chimera-lua",
  "serde",
- "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
