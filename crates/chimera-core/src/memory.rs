@@ -286,6 +286,12 @@ impl BinaryImage {
                 symbol_by_addr.entry(sym.addr).or_insert(idx);
             }
         }
+        // Index concrete GOT/IAT import slot addresses as fallback when no local symbol occupies them.
+        for (idx, sym) in symbols.iter().enumerate() {
+            if sym.addr != 0 && sym.is_external {
+                symbol_by_addr.entry(sym.addr).or_insert(idx);
+            }
+        }
 
         Self {
             path,

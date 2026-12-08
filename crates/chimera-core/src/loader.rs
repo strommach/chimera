@@ -9,7 +9,9 @@ use goblin::mach::load_command::CommandVariant;
 use goblin::pe;
 use goblin::Object;
 use memmap2::Mmap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::disasm::{create_disassembler, FlowKind, PcRelHint};
 use crate::error::{ChimeraError, Result};
 use crate::memory::{AddressSpace, BinaryBacking, BinaryImage};
 use crate::types::{
@@ -425,14 +427,18 @@ fn load_macho_single(
         }
     }
 
-    // Collect local/external symbols from nlist table.
+    // Collect local/external symbols from nlist table, preserving exact nlist indices for LC_DYSYMTAB.
+    let mut nlist_names: Vec<Option<String>> = Vec::new();
     for sym_res in macho.symbols() {
         let Ok((name, nlist)) = sym_res else {
+            nlist_names.push(None);
             continue;
         };
         if name.is_empty() || nlist.is_stab() {
+            nlist_names.push(None);
             continue;
         }
+        nlist_names.push(Some(name.to_string()));
         let is_undef = nlist.is_undefined();
         let addr = nlist.n_value;
         let kind = if is_undef {
@@ -487,11 +493,17 @@ fn load_macho_single(
         }
     }
 
-    // Collect imports.
+    // Collect imports (recording GOT/pointer slot addresses).
+    let mut import_slots: FxHashMap<Addr, String> = FxHashMap::default();
     if let Ok(imports) = macho.imports() {
         for imp in imports {
             if imp.name.is_empty() {
                 continue;
+            }
+            if imp.address != 0 {
+                import_slots
+                    .entry(imp.address)
+                    .or_insert_with(|| imp.name.to_string());
             }
             symbols.push(Symbol {
                 name: imp.name.to_string(),
@@ -503,8 +515,32 @@ fn load_macho_single(
         }
     }
 
+    // Resolve Mach-O `__stubs` / `__auth_stubs` via LC_DYSYMTAB indirect symbol table.
+    let mut resolved_stub_addrs: FxHashSet<Addr> = FxHashSet::default();
+    resolve_macho_dysymtab_stubs(
+        macho,
+        raw_slice,
+        endianness,
+        &nlist_names,
+        &mut symbols,
+        &mut resolved_stub_addrs,
+    );
+
     let address_space =
         AddressSpace::new(backing, slice_offset, slice_len, endianness, segments, sections)?;
+
+    // Secondary fallback: decode stub sections targeting GOT import slots (e.g., chained fixups
+    // or stripped indirect symbol tables).
+    if !import_slots.is_empty() {
+        resolve_code_thunks_by_slot(
+            arch,
+            &address_space,
+            &import_slots,
+            &mut resolved_stub_addrs,
+            &mut symbols,
+            |sec| matches!(sec.name.as_str(), "__stubs" | "__auth_stubs"),
+        );
+    }
 
     Ok(BinaryImage::new(
         path,
@@ -633,6 +669,325 @@ fn load_pe(
     ))
 }
 
+fn read_u32_endian(bytes: &[u8], endian: Endianness) -> Option<u32> {
+    let arr: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    Some(match endian {
+        Endianness::Little => u32::from_le_bytes(arr),
+        Endianness::Big => u32::from_be_bytes(arr),
+    })
+}
+
+fn read_u64_endian(bytes: &[u8], endian: Endianness) -> Option<u64> {
+    let arr: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+    Some(match endian {
+        Endianness::Little => u64::from_le_bytes(arr),
+        Endianness::Big => u64::from_be_bytes(arr),
+    })
+}
+
+/// Resolves Mach-O `S_SYMBOL_STUBS` sections (`__stubs`, `__auth_stubs`) using the
+/// `LC_DYSYMTAB` indirect symbol table and raw segment section headers (`reserved1`, `reserved2`).
+fn resolve_macho_dysymtab_stubs(
+    macho: &mach::MachO<'_>,
+    raw_slice: &[u8],
+    endianness: Endianness,
+    nlist_names: &[Option<String>],
+    symbols: &mut Vec<Symbol>,
+    resolved_stub_addrs: &mut FxHashSet<Addr>,
+) {
+    const SECTION_TYPE_MASK: u32 = 0x0000_00ff;
+    const S_SYMBOL_STUBS: u32 = 0x8;
+    const INDIRECT_SYMBOL_LOCAL: u32 = 0x8000_0000;
+    const INDIRECT_SYMBOL_ABS: u32 = 0x4000_0000;
+    const SIZEOF_SEGMENT_64: usize = 72;
+    const SIZEOF_SECTION_64: usize = 80;
+    const SIZEOF_SEGMENT_32: usize = 56;
+    const SIZEOF_SECTION_32: usize = 68;
+
+    let mut dysym = None;
+    for lc in &macho.load_commands {
+        if let CommandVariant::Dysymtab(d) = lc.command {
+            dysym = Some(d);
+            break;
+        }
+    }
+    let Some(dysym) = dysym else {
+        return;
+    };
+    if dysym.nindirectsyms == 0 {
+        return;
+    }
+
+    let ind_off = dysym.indirectsymoff as usize;
+    let ind_count = dysym.nindirectsyms as usize;
+    let Some(ind_end) = ind_off.checked_add(ind_count.saturating_mul(4)) else {
+        return;
+    };
+    if ind_end > raw_slice.len() {
+        return;
+    }
+
+    let mut record_stub_section = |sec_addr: Addr, sec_size: u64, flags: u32, r1: u32, r2: u32| {
+        if (flags & SECTION_TYPE_MASK) != S_SYMBOL_STUBS || r2 == 0 {
+            return;
+        }
+        let stride = r2 as u64;
+        let count = (sec_size / stride) as usize;
+        let start_idx = r1 as usize;
+        for i in 0..count {
+            let ind_idx = start_idx + i;
+            if ind_idx >= ind_count {
+                break;
+            }
+            let entry_off = ind_off + ind_idx * 4;
+            let Some(sym_idx) = read_u32_endian(&raw_slice[entry_off..], endianness) else {
+                break;
+            };
+            if (sym_idx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) != 0 {
+                continue;
+            }
+            let Some(Some(name)) = nlist_names.get(sym_idx as usize) else {
+                continue;
+            };
+            let stub_va = sec_addr.saturating_add((i as u64).saturating_mul(stride));
+            if resolved_stub_addrs.insert(stub_va) {
+                symbols.push(Symbol {
+                    name: name.clone(),
+                    addr: stub_va,
+                    size: Some(stride),
+                    kind: SymbolKind::Import,
+                    is_external: false,
+                });
+            }
+        }
+    };
+
+    for lc in &macho.load_commands {
+        match lc.command {
+            CommandVariant::Segment64(seg) => {
+                let mut off = lc.offset + SIZEOF_SEGMENT_64;
+                for _ in 0..seg.nsects {
+                    if off + SIZEOF_SECTION_64 > raw_slice.len() {
+                        break;
+                    }
+                    let sec_bytes = &raw_slice[off..off + SIZEOF_SECTION_64];
+                    if let (Some(addr), Some(size), Some(flags), Some(r1), Some(r2)) = (
+                        read_u64_endian(&sec_bytes[32..40], endianness),
+                        read_u64_endian(&sec_bytes[40..48], endianness),
+                        read_u32_endian(&sec_bytes[64..68], endianness),
+                        read_u32_endian(&sec_bytes[68..72], endianness),
+                        read_u32_endian(&sec_bytes[72..76], endianness),
+                    ) {
+                        record_stub_section(addr, size, flags, r1, r2);
+                    }
+                    off += SIZEOF_SECTION_64;
+                }
+            }
+            CommandVariant::Segment32(seg) => {
+                let mut off = lc.offset + SIZEOF_SEGMENT_32;
+                for _ in 0..seg.nsects {
+                    if off + SIZEOF_SECTION_32 > raw_slice.len() {
+                        break;
+                    }
+                    let sec_bytes = &raw_slice[off..off + SIZEOF_SECTION_32];
+                    if let (Some(addr), Some(size), Some(flags), Some(r1), Some(r2)) = (
+                        read_u32_endian(&sec_bytes[32..36], endianness),
+                        read_u32_endian(&sec_bytes[36..40], endianness),
+                        read_u32_endian(&sec_bytes[56..60], endianness),
+                        read_u32_endian(&sec_bytes[60..64], endianness),
+                        read_u32_endian(&sec_bytes[64..68], endianness),
+                    ) {
+                        record_stub_section(addr as u64, size as u64, flags, r1, r2);
+                    }
+                    off += SIZEOF_SECTION_32;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Decodes executable stub/thunk sections and maps indirect-jump thunks targeting known
+/// GOT/IAT import slot addresses back to their imported symbol names.
+pub(crate) fn resolve_code_thunks_by_slot<F>(
+    arch: Arch,
+    address_space: &AddressSpace,
+    import_slots: &FxHashMap<Addr, String>,
+    resolved_stub_addrs: &mut FxHashSet<Addr>,
+    symbols: &mut Vec<Symbol>,
+    mut section_pred: F,
+) where
+    F: FnMut(&Section) -> bool,
+{
+    if import_slots.is_empty() {
+        return;
+    }
+    let Ok(dis) = create_disassembler(arch) else {
+        return;
+    };
+
+    for sec in address_space.sections() {
+        if !sec.is_code || sec.size == 0 || !section_pred(sec) {
+            continue;
+        }
+        // Cap single-section thunk scan at 4 MiB to stay fast on huge code sections.
+        let scan_len = (sec.size as usize).min(4 * 1024 * 1024);
+        let Some(bytes) = address_space.slice_at(sec.va_start, scan_len) else {
+            continue;
+        };
+        let max_insns = (scan_len / arch.min_instruction_align() as usize).min(250_000);
+        let insns = dis.decode_linear(bytes, sec.va_start, max_insns);
+
+        match arch {
+            Arch::X86 | Arch::X86_64 => {
+                for (i, insn) in insns.iter().enumerate() {
+                    if insn.flow != FlowKind::IndirectBranch {
+                        continue;
+                    }
+                    let Some(name) = insn
+                        .data_refs
+                        .iter()
+                        .find_map(|slot| import_slots.get(slot))
+                    else {
+                        continue;
+                    };
+
+                    // If preceded by CET `endbr64`/`endbr32`, the stub starts at `endbr*`.
+                    let mut stub_va = insn.addr;
+                    let mut stub_size = insn.len() as u64;
+                    if i > 0 {
+                        let prev = &insns[i - 1];
+                        if prev.next_addr() == insn.addr
+                            && matches!(prev.mnemonic.as_str(), "endbr64" | "endbr32")
+                        {
+                            stub_va = prev.addr;
+                            stub_size += prev.len() as u64;
+                        }
+                    }
+
+                    if resolved_stub_addrs.insert(stub_va) {
+                        symbols.push(Symbol {
+                            name: name.clone(),
+                            addr: stub_va,
+                            size: Some(stub_size),
+                            kind: SymbolKind::Import,
+                            is_external: false,
+                        });
+                    }
+                }
+            }
+            Arch::AArch64 => {
+                // Track `adrp` instruction index + page per register.
+                let mut adrp_origins: FxHashMap<String, (usize, Addr)> = FxHashMap::default();
+                for (i, insn) in insns.iter().enumerate() {
+                    let Some(hint) = &insn.pc_rel_hint else {
+                        if matches!(
+                            insn.flow,
+                            FlowKind::IndirectBranch
+                                | FlowKind::UnconditionalBranch(_)
+                                | FlowKind::Return
+                        ) {
+                            adrp_origins.clear();
+                        }
+                        continue;
+                    };
+
+                    match hint {
+                        PcRelHint::Adrp { dst_reg, page } => {
+                            adrp_origins.insert(dst_reg.clone(), (i, *page));
+                        }
+                        PcRelHint::AddImm {
+                            dst_reg,
+                            src_reg,
+                            imm,
+                        } => {
+                            if let Some(&(adrp_idx, page)) = adrp_origins.get(src_reg) {
+                                let resolved = page.wrapping_add(*imm);
+                                if let Some(name) = import_slots.get(&resolved) {
+                                    if let Some(br_idx) = find_nearby_indirect_branch(&insns, i, 4)
+                                    {
+                                        let mut start_idx = adrp_idx;
+                                        if start_idx > 0
+                                            && insns[start_idx - 1].next_addr()
+                                                == insns[start_idx].addr
+                                            && insns[start_idx - 1].mnemonic == "bti"
+                                        {
+                                            start_idx -= 1;
+                                        }
+                                        let stub_va = insns[start_idx].addr;
+                                        let stub_size =
+                                            insns[br_idx].next_addr().saturating_sub(stub_va);
+                                        if resolved_stub_addrs.insert(stub_va) {
+                                            symbols.push(Symbol {
+                                                name: name.clone(),
+                                                addr: stub_va,
+                                                size: Some(stub_size),
+                                                kind: SymbolKind::Import,
+                                                is_external: false,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            adrp_origins.remove(dst_reg);
+                        }
+                        PcRelHint::MemBaseDisp { base_reg, disp } => {
+                            if let Some(&(adrp_idx, page)) = adrp_origins.get(base_reg) {
+                                let resolved = page.wrapping_add_signed(*disp);
+                                if let Some(name) = import_slots.get(&resolved) {
+                                    if let Some(br_idx) = find_nearby_indirect_branch(&insns, i, 3)
+                                    {
+                                        let mut start_idx = adrp_idx;
+                                        if start_idx > 0
+                                            && insns[start_idx - 1].next_addr()
+                                                == insns[start_idx].addr
+                                            && insns[start_idx - 1].mnemonic == "bti"
+                                        {
+                                            start_idx -= 1;
+                                        }
+                                        let stub_va = insns[start_idx].addr;
+                                        let stub_size =
+                                            insns[br_idx].next_addr().saturating_sub(stub_va);
+                                        if resolved_stub_addrs.insert(stub_va) {
+                                            symbols.push(Symbol {
+                                                name: name.clone(),
+                                                addr: stub_va,
+                                                size: Some(stub_size),
+                                                kind: SymbolKind::Import,
+                                                is_external: false,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn find_nearby_indirect_branch(
+    insns: &[crate::disasm::Instruction],
+    from_idx: usize,
+    max_lookahead: usize,
+) -> Option<usize> {
+    let end = (from_idx + 1 + max_lookahead).min(insns.len());
+    for j in (from_idx + 1)..end {
+        if insns[j].flow == FlowKind::IndirectBranch {
+            return Some(j);
+        }
+        if matches!(
+            insns[j].flow,
+            FlowKind::UnconditionalBranch(_) | FlowKind::Return | FlowKind::Trap
+        ) {
+            break;
+        }
+    }
+    None
+}
+
 fn mach_cputype_to_arch(ct: cputype::CpuType) -> Option<Arch> {
     match ct {
         cputype::CPU_TYPE_X86_64 => Some(Arch::X86_64),
@@ -726,6 +1081,24 @@ mod tests {
                 "expected LC_FUNCTION_STARTS for {arch}"
             );
             assert!(img.address_space.slice_at(entry, 16).is_some());
+            // Verify Mach-O __stubs / __auth_stubs resolved imported symbols onto executable stub VAs.
+            let stub_syms: Vec<_> = img
+                .symbols
+                .iter()
+                .filter(|s| {
+                    s.kind == SymbolKind::Import
+                        && !s.is_external
+                        && img.address_space.is_executable(s.addr)
+                })
+                .collect();
+            assert!(
+                !stub_syms.is_empty(),
+                "expected resolved Mach-O stub symbols for {arch}"
+            );
+            assert!(
+                stub_syms.iter().any(|s| s.name == "_getenv"),
+                "expected _getenv stub symbol in /bin/ls for {arch}"
+            );
         }
     }
 }
