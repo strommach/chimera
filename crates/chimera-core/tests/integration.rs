@@ -128,6 +128,33 @@ int main(int argc, char** argv) {
             let dot = export_function_dot(classify_fn);
             assert!(dot.starts_with("digraph \"_classify\""));
             assert!(dot.contains("->"));
+
+            // Verify .chimera redb persistence, incremental annotations, and instant reload.
+            let classify_addr = classify_fn.entry;
+            let expected_func_count = analysis.functions.len();
+            let expected_xref_count = analysis.xrefs.len();
+            let db_path = tmp_dir.join(format!("sample_{clang_arch}.chimera"));
+            project.save_as(&db_path).unwrap();
+            project.rename(classify_addr, "score_classifier").unwrap();
+            project
+                .set_comment(classify_addr, "Categorizes sum into 3 buckets")
+                .unwrap();
+            project.set_color(classify_addr, "#e06c75").unwrap();
+            drop(project);
+
+            let reloaded = Project::open_saved(&db_path, None).unwrap();
+            let cached = reloaded.analysis.as_ref().expect("cached analysis");
+            assert_eq!(cached.functions.len(), expected_func_count);
+            assert_eq!(cached.xrefs.len(), expected_xref_count);
+            assert_eq!(
+                cached.function_at(classify_addr).unwrap().name,
+                "score_classifier"
+            );
+            assert_eq!(
+                reloaded.comment_at(classify_addr),
+                Some("Categorizes sum into 3 buckets")
+            );
+            assert_eq!(reloaded.color_at(classify_addr), Some("#e06c75"));
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);

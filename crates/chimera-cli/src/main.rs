@@ -4,8 +4,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use chimera_core::{
-    create_disassembler, export_analysis_json, export_function_dot, extract_strings, Addr,
-    AnalysisOptions, Arch, LoadOptions, Project, StringOptions,
+    create_disassembler, export_analysis_json, export_function_dot, extract_strings,
+    is_chimera_project_path, Addr, AnalysisOptions, Arch, LoadOptions, Project, StringOptions,
 };
 use clap::{Args, Parser, Subcommand};
 
@@ -22,8 +22,12 @@ struct Cli {
 
 #[derive(Debug, Args)]
 struct TargetArgs {
-    /// Path to target binary (ELF, Mach-O, PE, or raw blob).
-    binary: PathBuf,
+    /// Path to target binary (ELF, Mach-O, PE, raw blob) or saved .chimera project database.
+    target: PathBuf,
+
+    /// Override backing binary path when opening a .chimera project whose binary moved.
+    #[arg(long)]
+    binary: Option<PathBuf>,
 
     /// Architecture hint (x86, x86_64, aarch64) — selects Fat Mach-O slice or raw arch.
     #[arg(long)]
@@ -46,6 +50,10 @@ impl TargetArgs {
             force_raw: self.raw,
         }
     }
+
+    fn open_project(&self) -> chimera_core::Result<Project> {
+        Project::open_auto(&self.target, &self.load_options(), self.binary.as_deref())
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -66,7 +74,10 @@ enum Command {
         /// Minimum string length to extract.
         #[arg(long, default_value_t = 4)]
         min_str_len: usize,
-        /// Write full JSON analysis report to file.
+        /// Force re-analysis even when opening a cached .chimera project.
+        #[arg(long)]
+        force: bool,
+        /// Write output to a .chimera project database (if ending in .chimera) or JSON report.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Number of functions to display in summary table.
@@ -126,6 +137,33 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+
+    /// View or incrementally edit annotations in a saved .chimera project database.
+    Annotate {
+        /// Path to a saved .chimera project database.
+        project: PathBuf,
+        /// Override backing binary path if moved.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// List all saved annotations in the project.
+        #[arg(long)]
+        list: bool,
+        /// Virtual address (hex) to annotate.
+        #[arg(long, value_parser = parse_hex_addr)]
+        addr: Option<Addr>,
+        /// Set or update custom symbol/function name (pass "" to clear).
+        #[arg(long)]
+        rename: Option<String>,
+        /// Set or update comment at address (pass "" to clear).
+        #[arg(long)]
+        comment: Option<String>,
+        /// Set or update hex highlight color at address (pass "" to clear).
+        #[arg(long)]
+        color: Option<String>,
+        /// Set or update bookmark label at address (pass "" to clear).
+        #[arg(long)]
+        bookmark: Option<String>,
+    },
 }
 
 fn parse_hex_addr(s: &str) -> Result<Addr, String> {
@@ -159,9 +197,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Analyze {
             target,
             min_str_len,
+            force,
             output,
             limit,
-        } => cmd_analyze(target, min_str_len, output, limit),
+        } => cmd_analyze(target, min_str_len, force, output, limit),
         Command::Disasm {
             target,
             function,
@@ -181,33 +220,64 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             function,
             output,
         } => cmd_cfg(target, function, output),
+        Command::Annotate {
+            project,
+            binary,
+            list,
+            addr,
+            rename,
+            comment,
+            color,
+            bookmark,
+        } => cmd_annotate(project, binary, list, addr, rename, comment, color, bookmark),
     }
 }
 
+fn ensure_analyzed(project: &mut Project, opts: &AnalysisOptions) -> chimera_core::Result<bool> {
+    if project.analysis.is_some() {
+        return Ok(false);
+    }
+    project.analyze(opts)?;
+    Ok(true)
+}
+
 fn cmd_info(target: TargetArgs, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let project = Project::open(&target.binary, &target.load_options())?;
+    let project = target.open_project()?;
     let img = &project.image;
 
     if json {
         let value = serde_json::json!({
             "path": img.path(),
+            "project_db": project.store_path(),
             "format": img.format,
             "arch": img.arch,
             "endianness": img.endianness,
             "image_base": img.image_base,
             "entry_point": img.entry_point,
+            "sha256": project.meta.binary_sha256,
             "segments": img.segments(),
             "sections": img.sections(),
             "symbol_count": img.symbols.len(),
             "function_start_count": img.function_starts.len(),
+            "cached_analysis": project.analysis.is_some(),
+            "annotations": project.annotations,
         });
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
 
-    println!("Binary:          {}", target.binary.display());
+    println!(
+        "Binary:          {}",
+        img.path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| target.target.display().to_string())
+    );
+    if let Some(db) = project.store_path() {
+        println!("Project DB:      {}", db.display());
+    }
     println!("Format:          {}", img.format);
     println!("Architecture:    {} ({}-endian)", img.arch, img.endianness);
+    println!("SHA-256:         {}", project.meta.binary_sha256);
     println!("Image Base:      0x{:x}", img.image_base);
     println!(
         "Entry Point:     {}",
@@ -254,11 +324,12 @@ fn cmd_info(target: TargetArgs, json: bool) -> Result<(), Box<dyn std::error::Er
 fn cmd_analyze(
     target: TargetArgs,
     min_str_len: usize,
+    force: bool,
     output: Option<PathBuf>,
     limit: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let mut project = Project::open(&target.binary, &target.load_options())?;
+    let mut project = target.open_project()?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();
@@ -269,21 +340,37 @@ fn cmd_analyze(
         },
         ..Default::default()
     };
-    project.analyze(&opts)?;
+    let ran_fresh = if force || project.analysis.is_none() {
+        project.analyze(&opts)?;
+        true
+    } else {
+        false
+    };
     let analyze_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     let analysis = project.analysis.as_ref().unwrap();
     let total_blocks: usize = analysis.functions.iter().map(|f| f.blocks.len()).sum();
     let total_insns: usize = analysis.functions.iter().map(|f| f.instruction_count()).sum();
 
-    println!(
-        "Analyzed {} ({} {}) in {:.2} ms (load {:.2} ms)",
-        target.binary.display(),
-        project.image.format,
-        project.image.arch,
-        analyze_ms,
-        load_ms
-    );
+    if ran_fresh {
+        println!(
+            "Analyzed {} ({} {}) in {:.2} ms (load {:.2} ms)",
+            target.target.display(),
+            project.image.format,
+            project.image.arch,
+            analyze_ms,
+            load_ms
+        );
+    } else {
+        println!(
+            "Loaded cached project {} ({} {}) in {:.2} ms",
+            target.target.display(),
+            project.image.format,
+            project.image.arch,
+            load_ms
+        );
+    }
+
     println!(
         "  Functions:    {}\n  Basic Blocks: {}\n  Instructions: {}\n  Xrefs:        {}\n  Strings:      {}",
         analysis.functions.len(),
@@ -312,9 +399,20 @@ fn cmd_analyze(
     }
 
     if let Some(out_path) = output {
-        let json = export_analysis_json(&project.image, analysis)?;
-        fs::write(&out_path, json)?;
-        println!("\nWrote JSON analysis report to {}", out_path.display());
+        let t_save = Instant::now();
+        if is_chimera_project_path(&out_path) {
+            project.save_as(&out_path)?;
+            println!(
+                "\nSaved project database to {} in {:.2} ms",
+                out_path.display(),
+                t_save.elapsed().as_secs_f64() * 1000.0
+            );
+        } else {
+            let analysis = project.analysis.as_ref().unwrap();
+            let json = export_analysis_json(&project.image, analysis)?;
+            fs::write(&out_path, json)?;
+            println!("\nWrote JSON analysis report to {}", out_path.display());
+        }
     }
 
     Ok(())
@@ -326,7 +424,7 @@ fn cmd_disasm(
     addr: Option<Addr>,
     count: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut project = Project::open(&target.binary, &target.load_options())?;
+    let mut project = target.open_project()?;
 
     if let Some(start_addr) = addr {
         let dis = create_disassembler(project.image.arch)?;
@@ -338,16 +436,16 @@ fn cmd_disasm(
             .ok_or_else(|| format!("address 0x{start_addr:x} is not mapped"))?;
         let insns = dis.decode_linear(slice, start_addr, count);
         for insn in insns {
-            print_instruction(&insn, None);
+            print_instruction(&insn, project.comment_at(insn.addr));
         }
         return Ok(());
     }
 
-    project.analyze(&AnalysisOptions::default())?;
+    ensure_analyzed(&mut project, &AnalysisOptions::default())?;
     let analysis = project.analysis.as_ref().unwrap();
     let func = resolve_function(&project, function.as_deref())?;
 
-    println!(
+    print!(
         "; function {} @ 0x{:x} ({} blocks, {} insns, {} bytes)",
         func.name,
         func.entry,
@@ -355,6 +453,14 @@ fn cmd_disasm(
         func.instruction_count(),
         func.size
     );
+    if let Some(color) = project.color_at(func.entry) {
+        print!(" [color={color}]");
+    }
+    println!();
+
+    if let Some(comment) = project.comment_at(func.entry) {
+        println!("; {comment}");
+    }
     let incoming = analysis.xrefs_to(func.entry);
     if !incoming.is_empty() {
         let callers: Vec<String> = incoming
@@ -368,19 +474,23 @@ fn cmd_disasm(
     for block in &func.blocks {
         println!("\nloc_{:x}:", block.start);
         for insn in &block.instructions {
-            let annotation = analysis
-                .xrefs_from(insn.addr)
-                .into_iter()
-                .find_map(|x| {
-                    if let Some(s) = analysis.string_at(x.to_addr) {
-                        Some(format!("\"{}\"", escape_preview(&s.value)))
-                    } else if let Some(sym) = project.image.symbol_at(x.to_addr) {
-                        Some(sym.name.clone())
-                    } else {
-                        None
-                    }
-                });
-            print_instruction(insn, annotation.as_deref());
+            let mut notes = Vec::new();
+            if let Some(user_comment) = project.comment_at(insn.addr) {
+                if insn.addr != func.entry {
+                    notes.push(user_comment.to_string());
+                }
+            }
+            if let Some(xref_note) = analysis.xrefs_from(insn.addr).into_iter().find_map(|x| {
+                if let Some(s) = analysis.string_at(x.to_addr) {
+                    Some(format!("\"{}\"", escape_preview(&s.value)))
+                } else {
+                    project.display_name(x.to_addr)
+                }
+            }) {
+                notes.push(xref_note);
+            }
+            let combined = (!notes.is_empty()).then(|| notes.join(" | "));
+            print_instruction(insn, combined.as_deref());
         }
     }
 
@@ -394,12 +504,22 @@ fn cmd_strings(
     limit: usize,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let project = Project::open(&target.binary, &target.load_options())?;
-    let opts = StringOptions {
-        min_len,
-        ..Default::default()
+    let project = target.open_project()?;
+    let mut strings = if let Some(ref analysis) = project.analysis {
+        analysis
+            .strings
+            .iter()
+            .filter(|s| s.value.len() >= min_len)
+            .cloned()
+            .collect()
+    } else {
+        let opts = StringOptions {
+            min_len,
+            ..Default::default()
+        };
+        extract_strings(&project.image, &opts)
     };
-    let mut strings = extract_strings(&project.image, &opts);
+
     if let Some(ref f) = filter {
         let needle = f.to_ascii_lowercase();
         strings.retain(|s| s.value.to_ascii_lowercase().contains(&needle));
@@ -425,8 +545,8 @@ fn cmd_strings(
 }
 
 fn cmd_xrefs(target: TargetArgs, query: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let mut project = Project::open(&target.binary, &target.load_options())?;
-    project.analyze(&AnalysisOptions::default())?;
+    let mut project = target.open_project()?;
+    ensure_analyzed(&mut project, &AnalysisOptions::default())?;
     let analysis = project.analysis.as_ref().unwrap();
 
     let addr = if let Ok(a) = parse_hex_addr(query) {
@@ -447,9 +567,8 @@ fn cmd_xrefs(target: TargetArgs, query: &str) -> Result<(), Box<dyn std::error::
     for x in to {
         let caller = x
             .from_func
-            .and_then(|f| analysis.function_at(f))
-            .map(|f| f.name.as_str())
-            .unwrap_or("<unknown>");
+            .and_then(|f| project.display_name(f))
+            .unwrap_or_else(|| "<unknown>".into());
         println!("    <- 0x{:016x}  [{:?}]  in {}", x.from_addr, x.kind, caller);
     }
     println!("  Outgoing ({}):", from.len());
@@ -457,12 +576,7 @@ fn cmd_xrefs(target: TargetArgs, query: &str) -> Result<(), Box<dyn std::error::
         let target_label = analysis
             .string_at(x.to_addr)
             .map(|s| format!("\"{}\"", escape_preview(&s.value)))
-            .or_else(|| {
-                project
-                    .image
-                    .symbol_at(x.to_addr)
-                    .map(|s| s.name.clone())
-            })
+            .or_else(|| project.display_name(x.to_addr))
             .unwrap_or_default();
         println!(
             "    -> 0x{:016x}  [{:?}]  {}",
@@ -478,8 +592,8 @@ fn cmd_cfg(
     function: Option<String>,
     output: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut project = Project::open(&target.binary, &target.load_options())?;
-    project.analyze(&AnalysisOptions::default())?;
+    let mut project = target.open_project()?;
+    ensure_analyzed(&mut project, &AnalysisOptions::default())?;
     let func = resolve_function(&project, function.as_deref())?;
     let dot = export_function_dot(func);
 
@@ -494,6 +608,85 @@ fn cmd_cfg(
         );
     } else {
         print!("{dot}");
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_annotate(
+    project_path: PathBuf,
+    binary: Option<PathBuf>,
+    list: bool,
+    addr: Option<Addr>,
+    rename: Option<String>,
+    comment: Option<String>,
+    color: Option<String>,
+    bookmark: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut project = Project::open_saved(&project_path, binary.as_deref())?;
+
+    let has_edit = rename.is_some() || comment.is_some() || color.is_some() || bookmark.is_some();
+    if has_edit {
+        let target_addr =
+            addr.ok_or("--addr <HEX> is required when modifying annotations")?;
+        if let Some(name) = rename {
+            if name.is_empty() {
+                project.clear_rename(target_addr)?;
+                println!("Cleared rename at 0x{target_addr:x}");
+            } else {
+                project.rename(target_addr, &name)?;
+                println!("Renamed 0x{target_addr:x} -> {name}");
+            }
+        }
+        if let Some(text) = comment {
+            if text.is_empty() {
+                project.clear_comment(target_addr)?;
+                println!("Cleared comment at 0x{target_addr:x}");
+            } else {
+                project.set_comment(target_addr, &text)?;
+                println!("Set comment at 0x{target_addr:x}");
+            }
+        }
+        if let Some(hex) = color {
+            if hex.is_empty() {
+                project.clear_color(target_addr)?;
+                println!("Cleared color at 0x{target_addr:x}");
+            } else {
+                project.set_color(target_addr, &hex)?;
+                println!("Set color at 0x{target_addr:x} -> {hex}");
+            }
+        }
+        if let Some(label) = bookmark {
+            if label.is_empty() {
+                project.clear_bookmark(target_addr)?;
+                println!("Cleared bookmark at 0x{target_addr:x}");
+            } else {
+                project.set_bookmark(target_addr, &label)?;
+                println!("Set bookmark at 0x{target_addr:x} -> {label}");
+            }
+        }
+    }
+
+    if list || !has_edit {
+        let ann = &project.annotations;
+        println!("Annotations in {}:", project_path.display());
+        println!("  Renames ({}):", ann.renames.len());
+        for (a, n) in &ann.renames {
+            println!("    0x{a:016x}  {n}");
+        }
+        println!("  Comments ({}):", ann.comments.len());
+        for (a, c) in &ann.comments {
+            println!("    0x{a:016x}  {c}");
+        }
+        println!("  Colors ({}):", ann.colors.len());
+        for (a, c) in &ann.colors {
+            println!("    0x{a:016x}  {c}");
+        }
+        println!("  Bookmarks ({}):", ann.bookmarks.len());
+        for (a, b) in &ann.bookmarks {
+            println!("    0x{a:016x}  {b}");
+        }
     }
 
     Ok(())
@@ -517,7 +710,6 @@ fn resolve_function<'a>(
         if let Some(f) = analysis.function_by_name(q) {
             return Ok(f);
         }
-        // Fallback: allow omitting leading underscore on Mach-O symbol names (`main` -> `_main`).
         let underscored = format!("_{q}");
         if let Some(f) = analysis.function_by_name(&underscored) {
             return Ok(f);
