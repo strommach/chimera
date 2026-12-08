@@ -22,6 +22,7 @@ fn main() {
             commands::undo_annotation,
             commands::redo_annotation,
             commands::run_lua_script,
+            commands::get_function_cfg,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Chimera desktop application");

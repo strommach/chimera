@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chimera_core::{
-    Addr, AnalysisOptions, Arch, ExtractedString, LoadOptions, Project, ProjectMutation, Segment,
-    XrefKind,
+    layout_function_cfg, Addr, AnalysisOptions, Arch, CfgLayout, ExtractedString, LayoutConfig,
+    LoadOptions, Project, ProjectMutation, Segment, XrefKind,
 };
 use chimera_lua::{PluginHost, SandboxConfig, SharedProject};
 use serde::Serialize;
@@ -508,4 +508,34 @@ pub fn run_lua_script(
         can_redo: proj.can_redo(),
         total_disasm_lines: idx.total_lines(),
     })
+}
+
+#[tauri::command]
+pub fn get_function_cfg(
+    state: State<'_, AppState>,
+    addr: Addr,
+) -> Result<Option<CfgLayout>, String> {
+    let shared = state.get_project()?;
+    let proj = shared
+        .lock()
+        .map_err(|_| "project lock poisoned".to_string())?;
+    let Some(ref analysis) = proj.analysis else {
+        return Ok(None);
+    };
+
+    let func = analysis
+        .function_at(addr)
+        .or_else(|| analysis.functions.iter().find(|f| f.block_at(addr).is_some()))
+        .or_else(|| {
+            if addr == 0 {
+                proj.image
+                    .entry_point
+                    .and_then(|ep| analysis.function_at(ep))
+                    .or_else(|| analysis.functions.first())
+            } else {
+                None
+            }
+        });
+
+    Ok(func.map(|f| layout_function_cfg(&proj, f, &LayoutConfig::default())))
 }
