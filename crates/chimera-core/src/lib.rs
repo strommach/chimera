@@ -13,6 +13,7 @@ pub mod project;
 pub mod storage;
 pub mod strings;
 pub mod types;
+pub mod unwind;
 
 pub use analysis::{
     analyze_image, AnalysisOptions, AnalysisResult, BasicBlock, CfgEdge, EdgeKind, Function, Xref,

@@ -17,6 +17,7 @@ use crate::memory::{AddressSpace, BinaryBacking, BinaryImage};
 use crate::types::{
     Addr, Arch, BinaryFormat, Endianness, Permissions, Section, Segment, Symbol, SymbolKind,
 };
+use crate::unwind::{parse_eh_frame_functions, parse_pe_pdata_functions};
 
 /// Options controlling how a binary file or buffer is loaded.
 #[derive(Debug, Clone, Default)]
@@ -273,6 +274,23 @@ fn load_elf(
 
     let len = backing.as_bytes().len();
     let address_space = AddressSpace::new(backing, 0, len, endianness, segments, sections)?;
+
+    // Discover function starts from `.eh_frame` (essential for stripped ELF binaries).
+    if let Some(eh_sec) = address_space
+        .sections()
+        .iter()
+        .find(|s| s.name == ".eh_frame" && s.size > 0)
+    {
+        if let Some(eh_bytes) = address_space.slice_at(eh_sec.va_start, eh_sec.size as usize) {
+            function_starts.extend(parse_eh_frame_functions(
+                eh_sec.va_start,
+                eh_bytes,
+                arch,
+                endianness,
+                address_space.sections(),
+            ));
+        }
+    }
 
     if !import_slots.is_empty() {
         let mut resolved_stubs = FxHashSet::default();
@@ -708,6 +726,24 @@ fn load_pe(
     let entry_point = (pe_obj.entry != 0).then_some(image_base.saturating_add(pe_obj.entry as u64));
     let len = backing.as_bytes().len();
     let address_space = AddressSpace::new(backing, 0, len, endianness, segments, sections)?;
+
+    // Discover function starts from PE `.pdata` (RUNTIME_FUNCTION unwind table).
+    if let Some(pdata_sec) = address_space
+        .sections()
+        .iter()
+        .find(|s| s.name == ".pdata" && s.size > 0)
+    {
+        if let Some(pdata_bytes) =
+            address_space.slice_at(pdata_sec.va_start, pdata_sec.size as usize)
+        {
+            function_starts.extend(parse_pe_pdata_functions(
+                arch,
+                image_base,
+                pdata_bytes,
+                address_space.sections(),
+            ));
+        }
+    }
 
     if !import_slots.is_empty() {
         let mut resolved_stubs = FxHashSet::default();
