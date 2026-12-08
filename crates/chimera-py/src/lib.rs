@@ -155,6 +155,27 @@ impl PyProject {
         }
     }
 
+    /// Closes any attached `.chimera` `redb` database handle, releasing its file lock.
+    fn close(&self) -> PyResult<()> {
+        lock_proj(&self.inner)?.detach_store();
+        Ok(())
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.close()?;
+        Ok(false)
+    }
+
     #[getter]
     fn functions(&self) -> PyResult<Vec<PyFunction>> {
         let p = lock_proj(&self.inner)?;

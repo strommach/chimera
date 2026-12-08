@@ -459,6 +459,7 @@ dependencies = [
  "chimera-core",
  "chimera-ir",
  "pyo3",
+ "pyo3-build-config",
 ]
 
 [[package]]

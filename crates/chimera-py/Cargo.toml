@@ -10,9 +10,11 @@ repository.workspace = true
 [lib]
 name = "chimera"
 crate-type = ["cdylib", "rlib"]
+test = false
+doctest = false
 
 [features]
-default = []
+default = ["extension-module"]
 extension-module = ["pyo3/extension-module"]
 
 [build-dependencies]
